@@ -385,3 +385,9 @@ Built with:
 **Note**: This application runs entirely locally and does not send data to external servers (except for web navigation). All AI processing happens through your local LM Studio instance. You can also connect it with your favorite API, i have test it with Anthropic API and it works well.
 
 Kaduxo Built with ❤️ for the AI community
+
+## Support
+
+Optional — never required. If this project helps you:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Q1K124VQFX)
