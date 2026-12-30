@@ -1,7 +1,7 @@
 {
   "name": "ai-browser",
-  "version": "1.0.0",
-  "description": "AI-powered browser with LM Studio integration, similar to ChatGPT Atlas",
+  "version": "2.0.0",
+  "description": "Privacy-first Electron browser with local LLMs and the Hermes agent (MCP tools, multi-tab, permission tiers, audit log, themes)",
   "main": "dist/main.js",
   "scripts": {
     "start": "npm run build && electron .",
