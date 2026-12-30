@@ -44,6 +44,27 @@ interface AgentAction {
   args: Record<string, unknown>;
 }
 
+// Multi-tab strip state (mirrors the main-process tab payload)
+interface TabInfo {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+interface TabsPayload {
+  tabs: TabInfo[];
+  activeTabId: string | null;
+}
+
+interface TabsAPI {
+  list: () => Promise<TabsPayload>;
+  create: (url?: string) => Promise<unknown>;
+  close: (id: string) => Promise<unknown>;
+  select: (id: string) => Promise<unknown>;
+  onUpdated: (callback: (payload: TabsPayload) => void) => void;
+}
+
 // Approval outcomes reported by the main process (it owns all dialogs now).
 const APPROVAL_ERROR_LABELS: Record<string, string> = {
   user_denied: "denied by user",
@@ -102,6 +123,8 @@ Local tools (tool + args):
 - highlight {"ref"|"selector"}
 - select_option {"ref"|"selector", "value": "..."}
 - script {"script": "..."}
+- tabs {"op": "list"|"new"|"select"|"close", "tabId"?: "t1", "url"?: "..."} (list/new/select/close browser tabs; each tab has its own snapshot refs)
+Every page tool (navigate, search, read_page, snapshot, click, type, press_key, scroll, wait_for, highlight, select_option, script) also accepts an optional "tabId" argument; when omitted it targets the active tab.
 Each action needs the user's approval unless auto-approve is on. After the actions run you get their JSON results plus the current page URL and title, then you choose the next step or give the final answer. Do not use [ACTION:...] tokens.`;
 }
 
@@ -130,6 +153,7 @@ class AIBrowser {
   private init() {
     this.setupEventListeners();
     this.setupNavigationHandlers();
+    this.setupTabBar();
     this.toggleAutoApproveVisibility(); // Set initial visibility
     this.addSystemMessage("AI Browser initialized. Ready to assist!");
   }
@@ -619,6 +643,113 @@ class AIBrowser {
   }
 
   /**
+   * Resolve the tabs bridge (preload exposes window.electronAPI.tabs in slice 3).
+   * Cast through unknown so this file compiles independently of preload.ts edits.
+   */
+  private tabsApi(): TabsAPI | null {
+    const api = window.electronAPI as unknown as { tabs?: TabsAPI } | undefined;
+    return api && api.tabs ? api.tabs : null;
+  }
+
+  /**
+   * Wire the tab strip to the main-process tab manager: render on every
+   * browser-tabs-updated push and load the current list once at startup.
+   */
+  private setupTabBar() {
+    const api = this.tabsApi();
+    if (!api) {
+      console.warn("[Tabs] window.electronAPI.tabs is not available");
+      return;
+    }
+    api.onUpdated((payload) => this.renderTabs(payload));
+    api
+      .list()
+      .then((payload) => this.renderTabs(payload))
+      .catch((error: any) => console.error("[Tabs] list failed:", error));
+  }
+
+  /**
+   * Render one pill per tab plus the "+" new-tab button.
+   * Built with DOM APIs only (textContent) — never innerHTML.
+   */
+  private renderTabs(payload: TabsPayload | null | undefined) {
+    const container = document.getElementById("tab-bar");
+    if (!container) return;
+    const tabs =
+      payload && Array.isArray(payload.tabs) ? payload.tabs : [];
+
+    container.textContent = "";
+
+    for (const tab of tabs) {
+      if (!tab || typeof tab.id !== "string") continue;
+
+      const pill = document.createElement("div");
+      pill.className = tab.active ? "tab-pill active" : "tab-pill";
+      pill.title = tab.url || tab.title || "New Tab";
+      pill.setAttribute("role", "tab");
+      pill.setAttribute("aria-selected", tab.active ? "true" : "false");
+      pill.addEventListener("click", () => {
+        void this.runTabAction((api) => api.select(tab.id));
+      });
+
+      const label = document.createElement("span");
+      label.className = "tab-title";
+      const text = (tab.title || tab.url || "New Tab").trim();
+      label.textContent = text || "New Tab";
+      pill.appendChild(label);
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "tab-close";
+      closeBtn.textContent = "×";
+      closeBtn.title = "Close tab";
+      closeBtn.setAttribute("aria-label", "Close tab");
+      closeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void this.runTabAction((api) => api.close(tab.id));
+      });
+      pill.appendChild(closeBtn);
+
+      container.appendChild(pill);
+    }
+
+    const newBtn = document.createElement("button");
+    newBtn.type = "button";
+    newBtn.className = "tab-new";
+    newBtn.textContent = "+";
+    newBtn.title = "New tab";
+    newBtn.setAttribute("aria-label", "New tab");
+    newBtn.addEventListener("click", () => {
+      void this.runTabAction((api) => api.create());
+    });
+    container.appendChild(newBtn);
+  }
+
+  /**
+   * Run a tabs IPC call; main pushes browser-tabs-updated too, but re-render
+   * from the returned payload so the strip updates even if a push is missed.
+   */
+  private async runTabAction(
+    fn: (api: TabsAPI) => Promise<unknown>
+  ): Promise<void> {
+    const api = this.tabsApi();
+    if (!api) return;
+    try {
+      const payload = await fn(api);
+      if (
+        payload &&
+        typeof payload === "object" &&
+        Array.isArray((payload as TabsPayload).tabs)
+      ) {
+        this.renderTabs(payload as TabsPayload);
+      }
+    } catch (error: any) {
+      console.error("[Tabs] action failed:", error);
+      this.addSystemMessage(`Tabs: ${error?.message || "action failed"}`);
+    }
+  }
+
+  /**
    * Switch between sidebar tabs
    */
   private switchTab(tabName: string) {
@@ -880,7 +1011,8 @@ Put one action object per block, or put a JSON array of action objects in one bl
 - click {"ref"|"selector"|"text"}, type {"ref"|"selector","text","clear"?,"submit"?}, press_key {"key"}
 - scroll {"direction"?,"ref"?,"selector"?,"amount"?}, wait_for {"text"?,"textGone"?,"selector"?,"urlContains"?,"timeoutMs"?}
 - highlight {"ref"|"selector"}, select_option {"ref"|"selector","value"}, script {"script"}
-Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's approval unless auto-approve is on. After your actions run you receive the JSON results plus the current page URL and title, then you give the next step or the final answer.`;
+- tabs {"op": "list"|"new"|"select"|"close", "tabId"?: "t1", "url"?: "..."} (list/new/select/close browser tabs)
+Every page tool accepts an optional "tabId" (defaults to the active tab); refs (e1, e2, ...) are per tab and come from a snapshot call on that tab. Each action needs the user's approval unless auto-approve is on. After your actions run you receive the JSON results plus the current page URL and title, then you give the next step or the final answer.`;
     }
 
     return prompt;
@@ -1231,6 +1363,12 @@ Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's appro
       case "script":
         detail = String(JSON.stringify(data.result) || "").slice(0, 80);
         break;
+      case "tabs": {
+        const tabList = Array.isArray(data.tabs) ? data.tabs : [];
+        detail = `${tabList.length} tab${tabList.length === 1 ? "" : "s"}`;
+        if (typeof data.tabId === "string") detail += ` → ${data.tabId}`;
+        break;
+      }
       default:
         detail = String(data.url || data.title || "");
     }

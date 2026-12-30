@@ -1,12 +1,12 @@
 /**
  * Main Process - Electron Entry Point
- * Handles window creation, BrowserView management, and IPC communication
+ * Handles window creation, WebContentsView tab management, and IPC communication
  */
 
 import {
   app,
   BrowserWindow,
-  BrowserView,
+  WebContentsView,
   ipcMain,
   dialog,
   shell,
@@ -43,7 +43,6 @@ const adDomains = [
 let adBlockerEnabled = true;
 
 let mainWindow: BrowserWindow | null = null;
-let browserView: BrowserView | null = null;
 
 // Security: Keep track of allowed operations
 const pendingOperations = new Map<string, { approved: boolean; data: any }>();
@@ -122,17 +121,9 @@ function createWindow() {
     show: false,
   });
 
-  // Create BrowserView for web content
-  browserView = new BrowserView({
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-      javascript: true,
-    },
-  });
-
-  mainWindow.setBrowserView(browserView);
+  // Slice 3: page content lives in WebContentsView tabs owned by the tab
+  // manager below — never the deprecated BrowserView. The first tab is created
+  // at the end of this function.
 
   // Hardening: the UI window never opens child windows and never navigates away
   // from the bundled index.html.
@@ -156,6 +147,14 @@ function createWindow() {
   // Load the main UI
   mainWindow.loadFile(UI_INDEX_FILE);
 
+  // Once the UI is up, push the tab strip and active page info so the renderer
+  // never starts on a stale strip.
+  mainWindow.webContents.on("did-finish-load", () => {
+    updateBrowserViewBounds();
+    emitTabsUpdated();
+    void sendPageInfo();
+  });
+
   // Show window when ready
   mainWindow.once("ready-to-show", () => {
     mainWindow?.show();
@@ -165,52 +164,167 @@ function createWindow() {
   // Handle window resize
   mainWindow.on("resize", updateBrowserViewBounds);
 
+  // Close every tab's webContents when the window goes away.
   mainWindow.on("closed", () => {
+    for (const tab of tabs) {
+      try {
+        tab.view.webContents.close();
+      } catch {
+        /* already destroyed */
+      }
+    }
+    tabs = [];
+    activeTabId = null;
     mainWindow = null;
-    browserView = null;
   });
 
-  // Navigation handlers for BrowserView
-  setupBrowserViewHandlers();
+  // Startup: one blank tab instead of the old single BrowserView.
+  createTab();
 }
 
 /**
- * Update BrowserView bounds to account for sidebar (400px right panel)
+ * Tab manager (slice 3): one WebContentsView per tab; only the active view is
+ * attached to mainWindow.contentView.
+ */
+
+const TOOLBAR_HEIGHT = 60; // Navigation toolbar height
+const SIDEBAR_WIDTH = 450; // AI sidebar width
+const TAB_BAR_HEIGHT = 36; // Tab strip under the toolbar
+
+interface TabState {
+  id: string; // "t1", "t2", ...
+  view: WebContentsView;
+  snapshotId: string | null;
+  snapshotRefs: Set<string>;
+}
+
+type TabSummary = { id: string; title: string; url: string; active: boolean };
+type TabsPayload = { tabs: TabSummary[]; activeTabId: string | null };
+
+let tabs: TabState[] = [];
+let activeTabId: string | null = null;
+let tabSeq = 0;
+
+function getTab(id: string | null | undefined): TabState | null {
+  const wanted = typeof id === "string" ? id.trim() : "";
+  if (!wanted) return null;
+  for (const tab of tabs) {
+    if (tab.id === wanted) return tab;
+  }
+  return null;
+}
+
+function getActiveTab(): TabState | null {
+  const active = getTab(activeTabId);
+  return active || (tabs.length > 0 ? tabs[0] : null);
+}
+
+function activeWebContents(): BrowserWebContents | null {
+  const tab = getActiveTab();
+  if (!tab) return null;
+  try {
+    if (tab.view.webContents.isDestroyed()) return null;
+    return tab.view.webContents;
+  } catch {
+    return null;
+  }
+}
+
+function tabSummary(tab: TabState): TabSummary {
+  let url = "";
+  let title = "";
+  try {
+    url = tab.view.webContents.getURL() || "";
+    title = tab.view.webContents.getTitle() || "";
+  } catch {
+    url = "";
+    title = "";
+  }
+  return { id: tab.id, title, url, active: tab.id === activeTabId };
+}
+
+function tabsPayload(): TabsPayload {
+  return {
+    tabs: tabs.map((tab) => tabSummary(tab)),
+    activeTabId,
+  };
+}
+
+function emitTabsUpdated(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send("browser-tabs-updated", tabsPayload());
+  } catch (error: any) {
+    console.error("[Tabs] emit failed:", error?.message || error);
+  }
+}
+
+function isActiveTab(tab: TabState): boolean {
+  return tab.id === activeTabId;
+}
+
+function detachTabView(tab: TabState): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.contentView.removeChildView(tab.view);
+  } catch {
+    /* not attached */
+  }
+}
+
+function attachTabView(tab: TabState): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.contentView.addChildView(tab.view);
+  } catch (error: any) {
+    console.error("[Tabs] attach failed:", error?.message || error);
+  }
+}
+
+/**
+ * Update the active tab's view bounds: below the 60 px toolbar plus the 36 px
+ * tab strip, left of the 450 px sidebar.
  */
 function updateBrowserViewBounds() {
-  if (!mainWindow || !browserView) return;
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const tab = getActiveTab();
+  if (!tab) return;
 
   const bounds = mainWindow.getBounds();
-  const sidebarWidth = 450; // AI sidebar width
-  const toolbarHeight = 60; // Navigation toolbar height
+  const top = TOOLBAR_HEIGHT + TAB_BAR_HEIGHT;
 
-  browserView.setBounds({
+  tab.view.setBounds({
     x: 0,
-    y: toolbarHeight,
-    width: bounds.width - sidebarWidth,
-    height: bounds.height - toolbarHeight,
+    y: top,
+    width: Math.max(0, bounds.width - SIDEBAR_WIDTH),
+    height: Math.max(0, bounds.height - top),
   });
 }
 
 /**
- * Setup event handlers for BrowserView navigation
+ * Per-tab hardening + navigation handlers (replaces setupBrowserViewHandlers).
+ * Renderer-facing events forward only for the active tab; browser-tabs-updated
+ * always fires after a title/url change.
  */
-function setupBrowserViewHandlers() {
-  if (!browserView) return;
-
-  const webContents = browserView.webContents;
+function setupTabHandlers(tab: TabState): void {
+  const webContents = tab.view.webContents;
 
   // Navigation events
   webContents.on("did-start-loading", () => {
+    if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-loading", true);
   });
 
   webContents.on("did-stop-loading", () => {
+    emitTabsUpdated();
+    if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-loading", false);
-    sendPageInfo();
+    void sendPageInfo();
   });
 
   webContents.on("did-navigate", (event, url) => {
+    emitTabsUpdated();
+    if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-navigated", {
       url,
       canGoBack: webContents.canGoBack(),
@@ -219,6 +333,8 @@ function setupBrowserViewHandlers() {
   });
 
   webContents.on("did-navigate-in-page", (event, url) => {
+    emitTabsUpdated();
+    if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-navigated", {
       url,
       canGoBack: webContents.canGoBack(),
@@ -227,6 +343,8 @@ function setupBrowserViewHandlers() {
   });
 
   webContents.on("page-title-updated", (event, title) => {
+    emitTabsUpdated();
+    if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-title-updated", title);
   });
 
@@ -249,14 +367,157 @@ function setupBrowserViewHandlers() {
 }
 
 /**
+ * Create a tab, attach its view and make it active. When `url` is given it is
+ * loaded through the awaited navigate path (navigation runs in the background
+ * so the tab can be selected immediately).
+ */
+function createTab(url?: string): TabState {
+  tabSeq += 1;
+  const id = `t${tabSeq}`;
+  const view = new WebContentsView({
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      javascript: true,
+    },
+  });
+  const tab: TabState = {
+    id,
+    view,
+    snapshotId: null,
+    snapshotRefs: new Set<string>(),
+  };
+
+  const previous = getActiveTab();
+  tabs.push(tab);
+  setupTabHandlers(tab);
+
+  if (previous && previous.id !== tab.id) detachTabView(previous);
+  activeTabId = tab.id;
+  attachTabView(tab);
+  updateBrowserViewBounds();
+  emitTabsUpdated();
+
+  const wantedUrl = typeof url === "string" ? url.trim() : "";
+  if (wantedUrl) {
+    void navigateInternal(wantedUrl, tab).catch((error: any) => {
+      console.error("[Tabs] initial navigation failed:", error?.message || error);
+    });
+  }
+
+  return tab;
+}
+
+function selectTab(id: string): TabState | null {
+  const target = getTab(id);
+  if (!target) return null;
+
+  const previous = getTab(activeTabId);
+  const changed = !previous || previous.id !== target.id;
+  if (changed) {
+    if (previous) detachTabView(previous);
+    activeTabId = target.id;
+    attachTabView(target);
+  }
+  updateBrowserViewBounds();
+  emitTabsUpdated();
+
+  if (changed) {
+    void sendPageInfo();
+    try {
+      const wc = target.view.webContents;
+      mainWindow?.webContents.send("browser-navigated", {
+        url: wc.getURL() || "",
+        canGoBack: wc.canGoBack(),
+        canGoForward: wc.canGoForward(),
+      });
+      mainWindow?.webContents.send("browser-loading", wc.isLoading());
+    } catch {
+      /* tab may already be destroyed */
+    }
+  }
+
+  return target;
+}
+
+function closeTab(id: string): boolean {
+  const index = tabs.findIndex((tab) => tab.id === id);
+  if (index === -1) return false;
+
+  const closed = tabs[index];
+  tabs.splice(index, 1);
+  detachTabView(closed);
+  try {
+    closed.view.webContents.close();
+  } catch {
+    /* already destroyed */
+  }
+
+  const wasActive = activeTabId === closed.id;
+  if (wasActive) {
+    const next = tabs[index] || tabs[index - 1] || null;
+    activeTabId = next ? next.id : null;
+    if (next) {
+      attachTabView(next);
+      updateBrowserViewBounds();
+    }
+  }
+
+  if (tabs.length === 0) {
+    // Keep one tab open: a fresh blank tab (createTab emits the update).
+    createTab();
+    return true;
+  }
+
+  emitTabsUpdated();
+  if (wasActive) {
+    void sendPageInfo();
+  }
+  return true;
+}
+
+/**
+ * Resolve the target tab for a tool call: `args.tabId` when provided, else the
+ * active tab. Unknown ids yield the shared unknown_tab error.
+ */
+function resolveTargetTab(
+  args: Record<string, unknown>
+):
+  | { ok: true; tab: TabState }
+  | { ok: false; error: ActionError } {
+  const raw = args["tabId"];
+  if (raw !== undefined && raw !== null && raw !== "") {
+    const tabId = typeof raw === "string" ? raw.trim() : "";
+    const tab = tabId ? getTab(tabId) : null;
+    if (!tab) {
+      return {
+        ok: false,
+        error: { code: "unknown_tab", message: "Unknown tab id" },
+      };
+    }
+    return { ok: true, tab };
+  }
+  const active = getActiveTab();
+  if (!active) {
+    return {
+      ok: false,
+      error: { code: "no_page", message: "no browser view" },
+    };
+  }
+  return { ok: true, tab: active };
+}
+
+/**
  * Send current page information to renderer
  */
 async function sendPageInfo() {
-  if (!browserView) return;
+  const tab = getActiveTab();
+  if (!tab) return;
 
   try {
-    const url = browserView.webContents.getURL();
-    const title = browserView.webContents.getTitle();
+    const url = tab.view.webContents.getURL();
+    const title = tab.view.webContents.getTitle();
 
     mainWindow?.webContents.send("page-info-updated", {
       url,
@@ -289,7 +550,7 @@ function normalizeTargetUrl(url: string): string {
 
 const NAVIGATION_TIMEOUT_MS = 30_000;
 
-type BrowserWebContents = BrowserView["webContents"];
+type BrowserWebContents = WebContentsView["webContents"];
 
 type NavigateResult = { ok: boolean; url: string; title: string };
 
@@ -383,9 +644,11 @@ function awaitPageLoad(
 }
 
 async function navigateInternal(
-  url: string
+  url: string,
+  tab?: TabState | null
 ): Promise<{ ok: boolean; url: string; title: string; error?: ActionError }> {
-  if (!browserView) {
+  const target = tab || getActiveTab();
+  if (!target) {
     return {
       ok: false,
       url: "",
@@ -395,7 +658,7 @@ async function navigateInternal(
   }
 
   const targetUrl = normalizeTargetUrl(url);
-  const wc = browserView.webContents;
+  const wc = target.view.webContents;
   const outcome = await awaitPageLoad(wc, NAVIGATION_TIMEOUT_MS, () => {
     wc.loadURL(targetUrl).catch((error: any) => {
       // ERR_ABORTED on redirects is normal; log the rest
@@ -436,52 +699,89 @@ async function navigateInternal(
 /**
  * Navigate the browser view and wait for the page to finish loading (30 s cap).
  */
-async function navigateToUrl(url: string): Promise<NavigateResult> {
-  const result = await navigateInternal(url);
+async function navigateToUrl(
+  url: string,
+  tabId?: string
+): Promise<NavigateResult> {
+  const wanted = typeof tabId === "string" ? tabId.trim() : "";
+  let tab: TabState | null = getActiveTab();
+  if (wanted) {
+    tab = getTab(wanted);
+    if (!tab) return { ok: false, url: "", title: "" };
+  }
+  const result = await navigateInternal(url, tab);
   return { ok: result.ok, url: result.url, title: result.title };
 }
 
-ipcMain.handle("navigate-to", async (event, url: string) =>
-  navigateToUrl(url)
+ipcMain.handle("navigate-to", async (event, url: string, tabId?: string) =>
+  navigateToUrl(url, tabId)
 );
 
 ipcMain.handle("navigate-back", async () => {
-  if (browserView?.webContents.canGoBack()) {
-    browserView.webContents.goBack();
+  const wc = activeWebContents();
+  if (wc && wc.canGoBack()) {
+    wc.goBack();
   }
 });
 
 ipcMain.handle("navigate-forward", async () => {
-  if (browserView?.webContents.canGoForward()) {
-    browserView.webContents.goForward();
+  const wc = activeWebContents();
+  if (wc && wc.canGoForward()) {
+    wc.goForward();
   }
 });
 
 ipcMain.handle("reload-page", async () => {
-  browserView?.webContents.reload();
+  const wc = activeWebContents();
+  if (wc) wc.reload();
 });
 
 ipcMain.handle("stop-loading", async () => {
-  browserView?.webContents.stop();
+  const wc = activeWebContents();
+  if (wc) wc.stop();
+});
+
+// Tab manager IPC (slice 3)
+ipcMain.handle("tab-list", async () => tabsPayload());
+
+ipcMain.handle("tab-new", async (event, url?: string) => {
+  const tab = createTab();
+  const wanted = typeof url === "string" ? url.trim() : "";
+  if (wanted) {
+    await navigateInternal(wanted, tab);
+  }
+  emitTabsUpdated();
+  return { ...tabsPayload(), tabId: tab.id };
+});
+
+ipcMain.handle("tab-close", async (event, id: string) => {
+  closeTab(typeof id === "string" ? id : "");
+  return tabsPayload();
+});
+
+ipcMain.handle("tab-select", async (event, id: string) => {
+  selectTab(typeof id === "string" ? id : "");
+  return tabsPayload();
 });
 
 // Page content extraction
-async function extractPageContent(): Promise<{
+async function extractPageContent(tab?: TabState | null): Promise<{
   url: string;
   title: string;
   content: string;
 } | null> {
-  if (!browserView) return null;
+  const target = tab || getActiveTab();
+  if (!target) return null;
 
   try {
-    const url = browserView.webContents.getURL();
+    const url = target.view.webContents.getURL();
     // Nothing loaded yet: executeJavaScript never resolves on a blank view
     if (!url || url === "about:blank") return null;
-    const title = browserView.webContents.getTitle();
+    const title = target.view.webContents.getTitle();
 
     // Extract page text content
     const content = await Promise.race([
-      browserView.webContents.executeJavaScript(`
+      target.view.webContents.executeJavaScript(`
       (function() {
         // Remove script and style elements
         const clone = document.body.cloneNode(true);
@@ -510,14 +810,17 @@ async function extractPageContent(): Promise<{
   }
 }
 
-ipcMain.handle("get-page-content", async () => extractPageContent());
+ipcMain.handle("get-page-content", async () =>
+  extractPageContent(getActiveTab())
+);
 
 // Get selected text
 ipcMain.handle("get-selected-text", async () => {
-  if (!browserView) return null;
+  const wc = activeWebContents();
+  if (!wc) return null;
 
   try {
-    const selectedText = await browserView.webContents.executeJavaScript(`
+    const selectedText = await wc.executeJavaScript(`
       window.getSelection().toString();
     `);
 
@@ -529,12 +832,22 @@ ipcMain.handle("get-selected-text", async () => {
 });
 
 // Execute JavaScript in page (with user approval)
-async function confirmAndRunScript(script: string): Promise<{
+async function confirmAndRunScript(
+  script: string,
+  tabId?: string
+): Promise<{
   success: boolean;
   result?: any;
   error?: string;
 }> {
-  if (!browserView) return { success: false, error: "No browser view" };
+  const wantedTab = typeof tabId === "string" ? tabId.trim() : "";
+  const target = wantedTab ? getTab(wantedTab) : getActiveTab();
+  if (!target) {
+    return {
+      success: false,
+      error: wantedTab ? "Unknown tab id" : "No browser view",
+    };
+  }
 
   try {
     // Security: Show confirmation dialog (always, for every caller including remote tools)
@@ -554,7 +867,7 @@ async function confirmAndRunScript(script: string): Promise<{
     }
 
     // Execute the script
-    const execResult = await browserView.webContents.executeJavaScript(script);
+    const execResult = await target.view.webContents.executeJavaScript(script);
     console.log("[Security] Script executed:", script);
 
     return { success: true, result: execResult };
@@ -629,14 +942,20 @@ type WaitProbe = {
   textGone?: boolean | null;
 };
 
-type PageAccessOk = { ok: true; wc: BrowserWebContents; url: string; title: string };
+type PageAccessOk = {
+  ok: true;
+  wc: BrowserWebContents;
+  url: string;
+  title: string;
+  tab: TabState;
+};
 type PageAccessErr = { ok: false; error: ActionError };
 type PageAccess = PageAccessOk | PageAccessErr;
 
-// Snapshot bookkeeping: refs are only valid for the snapshot that issued them.
+// Snapshot bookkeeping (slice 3): refs are only valid for the snapshot that
+// issued them, and snapshot state lives per tab (TabState.snapshotId /
+// TabState.snapshotRefs). The counter stays global so ids are unique.
 let snapshotCounter = 0;
-let currentSnapshotId = "";
-let lastSnapshotRefs: string[] = [];
 
 const KEY_CODES: Record<string, string> = {
   enter: "Enter",
@@ -1080,13 +1399,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-function pageAccess(): PageAccess {
-  if (!browserView) {
+function pageAccess(tab?: TabState | null): PageAccess {
+  const target = tab || getActiveTab();
+  if (!target) {
+    return { ok: false, error: { code: "no_page", message: "no browser view" } };
+  }
+  let wc: BrowserWebContents | null = null;
+  try {
+    if (!target.view.webContents.isDestroyed()) wc = target.view.webContents;
+  } catch {
+    wc = null;
+  }
+  if (!wc) {
     return { ok: false, error: { code: "no_page", message: "no browser view" } };
   }
   let url = "";
   try {
-    url = browserView.webContents.getURL() || "";
+    url = wc.getURL() || "";
   } catch {
     url = "";
   }
@@ -1095,40 +1424,43 @@ function pageAccess(): PageAccess {
   }
   let title = "";
   try {
-    title = browserView.webContents.getTitle() || "";
+    title = wc.getTitle() || "";
   } catch {
     title = "";
   }
-  return { ok: true, wc: browserView.webContents, url, title };
+  return { ok: true, wc, url, title, tab: target };
 }
 
-function checkSnapshotArg(args: Record<string, unknown>): ActionError | null {
+function checkSnapshotArg(
+  tab: TabState,
+  args: Record<string, unknown>
+): ActionError | null {
   const snapshotId = getStringArg(args, "snapshotId").trim();
-  if (snapshotId && snapshotId !== currentSnapshotId) {
+  if (snapshotId && snapshotId !== (tab.snapshotId || "")) {
     return {
       code: "stale_ref",
       message: `Snapshot ${snapshotId} is stale; current snapshot is ${
-        currentSnapshotId || "none"
+        tab.snapshotId || "none"
       }`,
     };
   }
   return null;
 }
 
-function refError(ref: string): ActionError | null {
+function refError(tab: TabState, ref: string): ActionError | null {
   if (!/^e\d+$/.test(ref)) {
     return {
       code: "invalid_args",
       message: `Invalid ref "${ref}" (expected e1, e2, ...)`,
     };
   }
-  if (!currentSnapshotId) {
+  if (!tab.snapshotId) {
     return {
       code: "stale_ref",
       message: "No snapshot yet — take a snapshot first",
     };
   }
-  if (lastSnapshotRefs.indexOf(ref) === -1) {
+  if (!tab.snapshotRefs.has(ref)) {
     return {
       code: "element_not_found",
       message: `Ref ${ref} is not in the current snapshot — take a new snapshot`,
@@ -1156,9 +1488,14 @@ function missError(ref: string, selector: string, text: string): ActionError {
   };
 }
 
-async function execInPage(script: string, timeoutMs: number = 15000): Promise<any> {
-  const view = browserView;
-  if (!view) return Promise.reject(new Error("no browser view"));
+async function execInPage(
+  script: string,
+  timeoutMs: number = 15000,
+  tab?: TabState | null
+): Promise<any> {
+  const target = tab || getActiveTab();
+  if (!target) return Promise.reject(new Error("no browser view"));
+  const view = target.view;
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const result: any = await Promise.race([
@@ -1182,8 +1519,32 @@ async function execInPage(script: string, timeoutMs: number = 15000): Promise<an
  */
 async function takePageSnapshot(args?: {
   maxText?: number;
+  tabId?: string;
 }): Promise<SnapshotResult> {
-  const access = pageAccess();
+  const wantedTabId =
+    args && typeof args.tabId === "string" ? args.tabId.trim() : "";
+  let target: TabState | null = null;
+  if (wantedTabId) {
+    target = getTab(wantedTabId);
+    if (!target) {
+      return {
+        ok: false,
+        error: { code: "unknown_tab", message: "Unknown tab id" },
+      };
+    }
+  } else {
+    target = getActiveTab();
+    if (!target) {
+      return {
+        ok: false,
+        error: { code: "no_page", message: "no browser view" },
+      };
+    }
+  }
+  if (!target) {
+    return { ok: false, error: { code: "no_page", message: "no browser view" } };
+  }
+  const access = pageAccess(target);
   if (!access.ok) return { ok: false, error: access.error };
 
   const maxTextRaw =
@@ -1196,7 +1557,8 @@ async function takePageSnapshot(args?: {
   try {
     data = (await execInPage(
       buildPageCall(SNAPSHOT_JS, { maxText }),
-      15000
+      15000,
+      target
     )) as RawSnapshot | null;
   } catch (error: any) {
     return {
@@ -1213,10 +1575,10 @@ async function takePageSnapshot(args?: {
 
   snapshotCounter += 1;
   const snapshotId = `s${snapshotCounter}`;
-  currentSnapshotId = snapshotId;
+  target.snapshotId = snapshotId;
 
   const refs: SnapshotRef[] = Array.isArray(data.refs) ? data.refs : [];
-  lastSnapshotRefs = refs.map((entry) => entry.ref);
+  target.snapshotRefs = new Set<string>(refs.map((entry) => entry.ref));
 
   const text = typeof data.text === "string" ? data.text : "";
   const textLength =
@@ -1259,7 +1621,15 @@ const STATE_CHANGING_TOOLS: string[] = [
 
 const SENSITIVE_TOOLS: string[] = ["script"];
 
-function toolTier(tool: string): ToolTier | null {
+function toolTier(
+  tool: string,
+  args?: Record<string, unknown>
+): ToolTier | null {
+  if (tool === "tabs") {
+    // `tabs list` is read-only; new/close/select change state (and prompt).
+    const op = args ? getStringArg(args, "op").trim().toLowerCase() : "";
+    return !op || op === "list" ? "read_only" : "state_changing";
+  }
   if (READ_ONLY_TOOLS.indexOf(tool) !== -1) return "read_only";
   if (STATE_CHANGING_TOOLS.indexOf(tool) !== -1) return "state_changing";
   if (SENSITIVE_TOOLS.indexOf(tool) !== -1) return "sensitive";
@@ -1309,10 +1679,11 @@ function hostFromUrl(rawUrl: string): string {
   }
 }
 
-function currentPageUrl(): string {
-  if (!browserView) return "";
+function currentPageUrl(tab?: TabState | null): string {
+  const target = tab || getActiveTab();
+  if (!target) return "";
   try {
-    return browserView.webContents.getURL() || "";
+    return target.view.webContents.getURL() || "";
   } catch {
     return "";
   }
@@ -1468,6 +1839,12 @@ function describeAction(tool: string, args: Record<string, unknown>): string {
       const value = getStringArg(args, "value").trim();
       return value ? `select "${value}" in a dropdown` : "select a dropdown option";
     }
+    case "tabs": {
+      const op = getStringArg(args, "op").trim().toLowerCase() || "list";
+      return op === "list"
+        ? "list the open browser tabs"
+        : `manage browser tabs (${op})`;
+    }
     default:
       return `run ${tool} on the page`;
   }
@@ -1603,12 +1980,19 @@ async function runPageAction(
   const autoRequested = !!opts && opts.auto === true;
 
   try {
-    const tier = toolTier(name);
+    const tier = toolTier(name, a);
     if (!tier) {
       return actionError(name, "unknown_tool", `Unknown tool: ${name}`);
     }
 
-    const pageUrl = currentPageUrl();
+    // Slice 3: resolve the target tab (args.tabId, else the active tab).
+    const resolvedTab = resolveTargetTab(a);
+    if (!resolvedTab.ok) {
+      return { ok: false, tool: name, error: resolvedTab.error };
+    }
+    const tab = resolvedTab.tab;
+
+    const pageUrl = currentPageUrl(tab);
     const host = hostFromUrl(pageUrl);
     const outcome = await authorizePageAction(
       name,
@@ -1631,7 +2015,7 @@ async function runPageAction(
       case "navigate": {
         const url = getStringArg(a, "url").trim();
         if (!url) return actionError(name, "invalid_args", "url is required");
-        const result = await navigateInternal(url);
+        const result = await navigateInternal(url, tab);
         if (!result.ok) {
           return actionError(
             name,
@@ -1653,8 +2037,8 @@ async function runPageAction(
         if (!query) {
           return actionError(name, "invalid_args", "query is required");
         }
-        const target = `https://duckduckgo.com/?q=${encodeURIComponent(query)}`;
-        const result = await navigateInternal(target);
+        const searchUrl = `https://duckduckgo.com/?q=${encodeURIComponent(query)}`;
+        const result = await navigateInternal(searchUrl, tab);
         if (!result.ok) {
           return actionError(
             name,
@@ -1673,7 +2057,7 @@ async function runPageAction(
 
       case "go_back":
       case "go_forward": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1714,7 +2098,7 @@ async function runPageAction(
       }
 
       case "reload": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1737,7 +2121,7 @@ async function runPageAction(
       }
 
       case "read_page": {
-        const page = await extractPageContent();
+        const page = await extractPageContent(tab);
         if (!page) {
           return actionError(name, "no_page", "no page loaded");
         }
@@ -1753,6 +2137,7 @@ async function runPageAction(
       case "snapshot": {
         const snap = await takePageSnapshot({
           maxText: getNumberArg(a, "maxText", 8000),
+          tabId: tab.id,
         });
         if (!snap.ok) {
           return actionError(name, snap.error.code, snap.error.message);
@@ -1774,7 +2159,7 @@ async function runPageAction(
       }
 
       case "click": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1782,10 +2167,10 @@ async function runPageAction(
         const ref = getStringArg(a, "ref").trim();
         const selector = getStringArg(a, "selector").trim();
         const text = getStringArg(a, "text");
-        const snapErr = checkSnapshotArg(a);
+        const snapErr = checkSnapshotArg(tab, a);
         if (snapErr) return actionError(name, snapErr.code, snapErr.message);
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         if (!ref && !selector && !text.trim()) {
@@ -1796,7 +2181,9 @@ async function runPageAction(
           );
         }
         const res = (await execInPage(
-          buildPageCall(CLICK_JS, { ref, selector, text: text.trim() })
+          buildPageCall(CLICK_JS, { ref, selector, text: text.trim() }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, text);
@@ -1819,7 +2206,7 @@ async function runPageAction(
       }
 
       case "type": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1832,10 +2219,10 @@ async function runPageAction(
         }
         const clear = getBoolArg(a, "clear", false);
         const submit = getBoolArg(a, "submit", false);
-        const snapErr = checkSnapshotArg(a);
+        const snapErr = checkSnapshotArg(tab, a);
         if (snapErr) return actionError(name, snapErr.code, snapErr.message);
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         if (!ref && !selector) {
@@ -1846,7 +2233,9 @@ async function runPageAction(
           );
         }
         const res = (await execInPage(
-          buildPageCall(TYPE_JS, { ref, selector, text: textValue, clear, submit })
+          buildPageCall(TYPE_JS, { ref, selector, text: textValue, clear, submit }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, "");
@@ -1870,7 +2259,7 @@ async function runPageAction(
       }
 
       case "press_key": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1897,7 +2286,7 @@ async function runPageAction(
       }
 
       case "scroll": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1923,11 +2312,13 @@ async function runPageAction(
           );
         }
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         const res = (await execInPage(
-          buildPageCall(SCROLL_JS, { direction, amount, ref, selector })
+          buildPageCall(SCROLL_JS, { direction, amount, ref, selector }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, "");
@@ -1951,7 +2342,7 @@ async function runPageAction(
       }
 
       case "hover": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -1966,11 +2357,13 @@ async function runPageAction(
           );
         }
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         const res = (await execInPage(
-          buildPageCall(HOVER_JS, { ref, selector })
+          buildPageCall(HOVER_JS, { ref, selector }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, "");
@@ -1989,7 +2382,7 @@ async function runPageAction(
       }
 
       case "select_option": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -2008,11 +2401,13 @@ async function runPageAction(
           );
         }
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         const res = (await execInPage(
-          buildPageCall(SELECT_JS, { ref, selector, value })
+          buildPageCall(SELECT_JS, { ref, selector, value }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, "");
@@ -2045,7 +2440,7 @@ async function runPageAction(
       }
 
       case "highlight": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -2060,11 +2455,13 @@ async function runPageAction(
           );
         }
         if (ref) {
-          const err = refError(ref);
+          const err = refError(tab, ref);
           if (err) return actionError(name, err.code, err.message);
         }
         const res = (await execInPage(
-          buildPageCall(HIGHLIGHT_JS, { ref, selector })
+          buildPageCall(HIGHLIGHT_JS, { ref, selector }),
+          15000,
+          tab
         )) as ScriptResult | null;
         if (!res || !res.found) {
           const miss = missError(ref, selector, "");
@@ -2082,7 +2479,7 @@ async function runPageAction(
       }
 
       case "wait_for": {
-        const access = pageAccess();
+        const access = pageAccess(tab);
         if (!access.ok) {
           return actionError(name, access.error.code, access.error.message);
         }
@@ -2115,7 +2512,8 @@ async function runPageAction(
                   textGone,
                   selector,
                 }),
-                5000
+                5000,
+                tab
               )) as WaitProbe | null;
             } catch {
               probe = null;
@@ -2167,7 +2565,7 @@ async function runPageAction(
         if (!script.trim()) {
           return actionError(name, "invalid_args", "script is required");
         }
-        const result = await confirmAndRunScript(script);
+        const result = await confirmAndRunScript(script, tab.id);
         if (!result.success) {
           const message = result.error || "Script failed";
           recordAudit(name, a, source, "denied", pageUrl, host);
@@ -2182,14 +2580,12 @@ async function runPageAction(
         recordAudit(name, a, source, "allowed", pageUrl, host);
         let url = "";
         let title = "";
-        if (browserView) {
-          try {
-            url = browserView.webContents.getURL() || "";
-            title = browserView.webContents.getTitle() || "";
-          } catch {
-            url = "";
-            title = "";
-          }
+        try {
+          url = tab.view.webContents.getURL() || "";
+          title = tab.view.webContents.getTitle() || "";
+        } catch {
+          url = "";
+          title = "";
         }
         return {
           ok: true,
@@ -2198,6 +2594,85 @@ async function runPageAction(
           title,
           data: { result: result.result, url, title },
         };
+      }
+
+      case "tabs": {
+        const op = getStringArg(a, "op").trim().toLowerCase();
+        if (!op || op === "list") {
+          return { ok: true, tool: name, data: tabsPayload() };
+        }
+        if (op === "new") {
+          const rawUrl = getStringArg(a, "url").trim();
+          const newTab = createTab();
+          let newUrl = "";
+          let newTitle = "";
+          if (rawUrl) {
+            const nav = await navigateInternal(rawUrl, newTab);
+            if (!nav.ok) {
+              return actionError(
+                name,
+                nav.error?.code || "internal",
+                nav.error?.message || "navigation failed"
+              );
+            }
+            newUrl = nav.url;
+            newTitle = nav.title;
+          } else {
+            try {
+              newUrl = newTab.view.webContents.getURL() || "";
+              newTitle = newTab.view.webContents.getTitle() || "";
+            } catch {
+              newUrl = "";
+              newTitle = "";
+            }
+          }
+          emitTabsUpdated();
+          return {
+            ok: true,
+            tool: name,
+            url: newUrl,
+            title: newTitle,
+            data: { ...tabsPayload(), tabId: newTab.id },
+          };
+        }
+        if (op === "close" || op === "select") {
+          const wantedId = getStringArg(a, "tabId").trim();
+          if (!wantedId) {
+            return actionError(name, "invalid_args", "tabId is required");
+          }
+          if (op === "select") {
+            const picked = selectTab(wantedId);
+            if (!picked) {
+              return actionError(name, "unknown_tab", "Unknown tab id");
+            }
+            let selUrl = "";
+            let selTitle = "";
+            try {
+              selUrl = picked.view.webContents.getURL() || "";
+              selTitle = picked.view.webContents.getTitle() || "";
+            } catch {
+              selUrl = "";
+              selTitle = "";
+            }
+            return {
+              ok: true,
+              tool: name,
+              url: selUrl,
+              title: selTitle,
+              data: tabsPayload(),
+            };
+          }
+          if (!getTab(wantedId)) {
+            return actionError(name, "unknown_tab", "Unknown tab id");
+          }
+          closeTab(wantedId);
+          return { ok: true, tool: name, data: tabsPayload() };
+        }
+        return actionError(
+          name,
+          "invalid_args",
+          "op must be one of list, new, close, select"
+        );
       }
 
       default:
@@ -2209,17 +2684,20 @@ async function runPageAction(
   return actionError(name, "internal", "Unhandled tool state");
 }
 
-ipcMain.handle("page-snapshot", async (event, args?: { maxText?: number }) => {
-  try {
-    return await takePageSnapshot(args);
-  } catch (error: any) {
-    const result: SnapshotResult = {
-      ok: false,
-      error: { code: "internal", message: error?.message || String(error) },
-    };
-    return result;
+ipcMain.handle(
+  "page-snapshot",
+  async (event, args?: { maxText?: number; tabId?: string }) => {
+    try {
+      return await takePageSnapshot(args);
+    } catch (error: any) {
+      const result: SnapshotResult = {
+        ok: false,
+        error: { code: "internal", message: error?.message || String(error) },
+      };
+      return result;
+    }
   }
-});
+);
 
 ipcMain.handle("page-audit-tail", async () => readAuditTail());
 
@@ -2935,6 +3413,9 @@ function startRemoteControl(): void {
             ? (parsed.args as Record<string, unknown>)
             : {};
         const result = await runPageAction(toolName, toolArgs, REMOTE_ACTION_OPTIONS);
+        const wantedTabId =
+          typeof toolArgs["tabId"] === "string" ? toolArgs["tabId"].trim() : "";
+        const snapshotTab = wantedTabId ? getTab(wantedTabId) : getActiveTab();
         const envelope: {
           ok: boolean;
           data?: any;
@@ -2943,7 +3424,7 @@ function startRemoteControl(): void {
           dialogs: any[];
         } = {
           ok: result.ok,
-          snapshotId: currentSnapshotId || "",
+          snapshotId: (snapshotTab && snapshotTab.snapshotId) || "",
           dialogs: [],
         };
         if (result.ok) envelope.data = result.data;

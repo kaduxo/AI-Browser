@@ -36,6 +36,21 @@ export type PageActionResult =
 
 export type NavigateResult = { ok: boolean; url: string; title: string };
 
+// Tab manager types (mirror the main-process tab payload, slice 3)
+export type TabSummary = {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+};
+
+export type TabsPayload = {
+  tabs: TabSummary[];
+  activeTabId: string | null;
+};
+
+export type TabCreateResult = TabsPayload & { tabId: string };
+
 // Navigation API
 const navigationAPI = {
   navigateTo: (url: string): Promise<NavigateResult> =>
@@ -60,6 +75,19 @@ const navigationAPI = {
   },
 };
 
+// Tab manager API (slice 3: WebContentsView tabs)
+const tabsAPI = {
+  list: (): Promise<TabsPayload> => ipcRenderer.invoke("tab-list"),
+  create: (url?: string): Promise<TabCreateResult> =>
+    ipcRenderer.invoke("tab-new", url),
+  close: (id: string): Promise<TabsPayload> =>
+    ipcRenderer.invoke("tab-close", id),
+  select: (id: string): Promise<TabsPayload> =>
+    ipcRenderer.invoke("tab-select", id),
+  onUpdated: (callback: (payload: TabsPayload) => void) =>
+    ipcRenderer.on("browser-tabs-updated", (_event, payload) => callback(payload)),
+};
+
 // Page content API
 const contentAPI = {
   getPageContent: () => ipcRenderer.invoke("get-page-content"),
@@ -70,7 +98,7 @@ const contentAPI = {
 
 // Page automation API (snapshot refs + shared tool actions)
 const pageAPI = {
-  snapshot: (args?: { maxText?: number }): Promise<SnapshotResult> =>
+  snapshot: (args?: { maxText?: number; tabId?: string }): Promise<SnapshotResult> =>
     ipcRenderer.invoke("page-snapshot", args),
   runAction: (
     tool: string,
@@ -127,6 +155,7 @@ const hermesAPI = {
 // Expose APIs to renderer
 contextBridge.exposeInMainWorld("electronAPI", {
   navigation: navigationAPI,
+  tabs: tabsAPI,
   content: contentAPI,
   page: pageAPI,
   file: fileAPI,
@@ -139,6 +168,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 // Type definitions for TypeScript
 export interface ElectronAPI {
   navigation: typeof navigationAPI;
+  tabs: typeof tabsAPI;
   content: typeof contentAPI;
   page: typeof pageAPI;
   file: typeof fileAPI;
