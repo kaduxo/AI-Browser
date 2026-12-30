@@ -204,6 +204,29 @@ If using a different model or API:
 2. Set the correct **Model Name**
 3. Adjust **Temperature** and **Max Tokens** as needed
 
+### Hermes (gateway host)
+
+The Hermes provider talks to a Hermes Agent gateway's OpenAI-compatible API
+server over Tailscale.
+
+- **Base URL**: `http://127.0.0.1:8642/v1` for a local gateway. Across
+  machines, use the gateway host's Tailscale address (for example
+  `http://<gateway-tailscale-ip>:8642/v1`); the API server binds that address
+  only and is not reachable on the LAN or on `0.0.0.0`
+- **Model**: `hermes-agent` (default agent). Set a profile name to use
+  `/p/<profile>/v1/...` instead
+- **API key**: set `API_SERVER_KEY` on the gateway host and paste the same key
+  into Settings → Hermes. The app stores it in its own user-data folder
+  (encrypted with the OS keystore when available, file mode `0600`), never in
+  this repository and never in `localStorage`
+- **Where the tools run**: the agent's tools, memory and skills execute on the
+  gateway host, not on this laptop. The browser only provides the open tab,
+  selected text, and the `[ACTION:...]` commands that navigate, search or run
+  page script in this window
+- **Chat requests** are made from the Electron main process (the renderer has
+  no network access to the gateway and never sees the key), with a 180 second
+  timeout and an interrupt button that aborts the in-flight request
+
 ## Examples
 
 ### Example 1: Summarize a News Article

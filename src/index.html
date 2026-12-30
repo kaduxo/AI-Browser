@@ -683,6 +683,7 @@
                 <select class="setting-input" id="ai-provider">
                   <option value="lmstudio">LM Studio (Local)</option>
                   <option value="anthropic">Anthropic (Claude)</option>
+                  <option value="hermes">Hermes (gateway)</option>
                 </select>
               </div>
 
@@ -748,6 +749,60 @@
                 </div>
               </div>
 
+              <!-- Hermes Settings -->
+              <div id="hermes-settings" style="display: none">
+                <div class="setting-group">
+                  <label class="setting-label">Base URL</label>
+                  <input
+                    type="text"
+                    class="setting-input"
+                    id="hermes-base-url"
+                    value="http://127.0.0.1:8642/v1"
+                  />
+                </div>
+
+                <div class="setting-group">
+                  <label class="setting-label">Model</label>
+                  <input
+                    type="text"
+                    class="setting-input"
+                    id="hermes-model"
+                    value="hermes-agent"
+                  />
+                </div>
+
+                <div class="setting-group">
+                  <label class="setting-label">Profile</label>
+                  <input
+                    type="text"
+                    class="setting-input"
+                    id="hermes-profile"
+                    placeholder="default agent if empty"
+                  />
+                </div>
+
+                <div class="setting-group">
+                  <label class="setting-label">API Key</label>
+                  <input
+                    type="password"
+                    class="setting-input"
+                    id="hermes-api-key"
+                    placeholder="saved on this machine"
+                  />
+                  <small
+                    style="
+                      font-size: 11px;
+                      color: #6b7280;
+                      margin-top: 4px;
+                      display: block;
+                    "
+                  >
+                    Saved by the app in its user-data folder, never in this
+                    window. Leave the field empty to clear the key.
+                  </small>
+                </div>
+              </div>
+
               <div class="setting-group">
                 <label class="setting-label">Temperature (0-1)</label>
                 <input
@@ -769,7 +824,7 @@
                   id="max-tokens"
                   value="512"
                   min="1"
-                  max="4096"
+                  max="32768"
                 />
               </div>
 

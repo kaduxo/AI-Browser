@@ -62,6 +62,23 @@ const adBlockerAPI = {
   getStatus: () => ipcRenderer.invoke("get-ad-blocker-status"),
 };
 
+// Hermes API (messages go to the main process; the key stays there)
+const hermesAPI = {
+  setKey: (key: string) => ipcRenderer.invoke("hermes-set-key", key),
+  keyStatus: () => ipcRenderer.invoke("hermes-key-status"),
+  chat: (args: {
+    baseUrl: string;
+    profile?: string;
+    model?: string;
+    messages: { role: string; content: string }[];
+    temperature?: number;
+    maxTokens?: number;
+  }) => ipcRenderer.invoke("hermes-chat", args),
+  abort: () => ipcRenderer.invoke("hermes-abort"),
+  test: (args: { baseUrl: string; profile?: string; model?: string }) =>
+    ipcRenderer.invoke("hermes-test", args),
+};
+
 // Expose APIs to renderer
 contextBridge.exposeInMainWorld("electronAPI", {
   navigation: navigationAPI,
@@ -70,6 +87,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   shell: shellAPI,
   agent: agentAPI,
   adBlocker: adBlockerAPI,
+  hermes: hermesAPI,
 });
 
 // Type definitions for TypeScript
@@ -80,6 +98,7 @@ export interface ElectronAPI {
   shell: typeof shellAPI;
   agent: typeof agentAPI;
   adBlocker: typeof adBlockerAPI;
+  hermes: typeof hermesAPI;
 }
 
 declare global {

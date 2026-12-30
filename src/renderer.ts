@@ -9,11 +9,14 @@
  * AI Configuration and State
  */
 interface AISettings {
-  provider: "lmstudio" | "anthropic";
+  provider: "lmstudio" | "anthropic" | "hermes";
   apiEndpoint: string;
   modelName: string;
   anthropicApiKey?: string;
   anthropicModel?: string;
+  hermesBaseUrl?: string;
+  hermesModel?: string;
+  hermesProfile?: string;
   temperature: number;
   maxTokens: number;
 }
@@ -35,6 +38,17 @@ interface Bookmark {
   url: string;
   timestamp: number;
 }
+
+// Frontend system prompt sent on Hermes calls only. Hermes layers this on top of
+// its own prompt, so the agent keeps its tools.
+const HERMES_SYSTEM_PROMPT = `You are answering inside AI Browser on the user's laptop.
+Your tools run on the Hermes gateway host, not on the laptop.
+The user message may include the open page title, URL, and selected text. Trust that block as the page they are looking at.
+When you need the browser to act on that window, emit one or more of these tokens, each on its own:
+[ACTION:navigate:https://example.com]
+[ACTION:search:query]
+[ACTION:script:javascript]
+Do not wrap those tokens in quotes or markdown. After the browser runs them it will send you the next page. Use your own web and browser tools only for research that is not already the open tab.`;
 
 class AIBrowser {
   private settings: AISettings;
@@ -66,17 +80,25 @@ class AIBrowser {
    * Load settings from localStorage
    */
   private loadSettings(): AISettings {
-    const saved = localStorage.getItem("ai-settings");
-    if (saved) {
-      return JSON.parse(saved);
-    }
-    return {
+    const defaults: AISettings = {
       provider: "lmstudio",
       apiEndpoint: "http://localhost:1234/v1/chat/completions",
       modelName: "local-model",
+      hermesBaseUrl: "http://127.0.0.1:8642/v1",
+      hermesModel: "hermes-agent",
+      hermesProfile: "",
       temperature: 0.7,
       maxTokens: 512,
     };
+    const saved = localStorage.getItem("ai-settings");
+    if (saved) {
+      try {
+        return { ...defaults, ...JSON.parse(saved) };
+      } catch {
+        return defaults;
+      }
+    }
+    return defaults;
   }
 
   /**
@@ -194,10 +216,15 @@ class AIBrowser {
 
     // Settings - Provider switcher
     document.getElementById("ai-provider")?.addEventListener("change", (e) => {
-      const provider = (e.target as HTMLSelectElement).value as
-        | "lmstudio"
-        | "anthropic";
+      const provider = (e.target as HTMLSelectElement).value as AISettings["provider"];
       this.settings.provider = provider;
+      if (provider === "hermes" && this.settings.maxTokens === 512) {
+        this.settings.maxTokens = 4096;
+        const maxTokensInput = document.getElementById(
+          "max-tokens"
+        ) as HTMLInputElement | null;
+        if (maxTokensInput) maxTokensInput.value = "4096";
+      }
       this.saveSettings();
       this.toggleProviderSettings(provider);
     });
@@ -224,6 +251,34 @@ class AIBrowser {
       ?.addEventListener("change", (e) => {
         this.settings.anthropicModel = (e.target as HTMLSelectElement).value;
         this.saveSettings();
+      });
+
+    document
+      .getElementById("hermes-base-url")
+      ?.addEventListener("change", (e) => {
+        this.settings.hermesBaseUrl = (e.target as HTMLInputElement).value.trim();
+        this.saveSettings();
+      });
+
+    document.getElementById("hermes-model")?.addEventListener("change", (e) => {
+      this.settings.hermesModel = (e.target as HTMLInputElement).value.trim();
+      this.saveSettings();
+    });
+
+    document
+      .getElementById("hermes-profile")
+      ?.addEventListener("change", (e) => {
+        this.settings.hermesProfile = (
+          e.target as HTMLInputElement
+        ).value.trim();
+        this.saveSettings();
+      });
+
+    document
+      .getElementById("hermes-api-key")
+      ?.addEventListener("change", (e) => {
+        const input = e.target as HTMLInputElement;
+        this.saveHermesKey((input.value || "").trim(), input);
       });
 
     document.getElementById("temperature")?.addEventListener("change", (e) => {
@@ -518,19 +573,46 @@ class AIBrowser {
   }
 
   /**
+   * Save the Hermes API key in the main process (never in localStorage)
+   */
+  private async saveHermesKey(key: string, input: HTMLInputElement) {
+    try {
+      const result = await window.electronAPI.hermes.setKey(key);
+      input.value = "";
+      const status = await window.electronAPI.hermes.keyStatus();
+      if (key.length > 0) {
+        if (!status.configured) {
+          this.addSystemMessage("Key not saved");
+        } else if (result && result.encrypted === false) {
+          this.addSystemMessage(
+            "Key saved (OS encryption unavailable — stored in a 0600 file under the app's user data)"
+          );
+        } else {
+          this.addSystemMessage("Key saved");
+        }
+      } else {
+        this.addSystemMessage("Key cleared");
+      }
+    } catch (error: any) {
+      console.error("[Hermes] Failed to save key:", error);
+      this.addSystemMessage(`Failed to save Hermes key: ${error.message}`);
+    }
+  }
+
+  /**
    * Toggle provider settings visibility
    */
-  private toggleProviderSettings(provider: "lmstudio" | "anthropic") {
-    const lmstudioSettings = document.getElementById("lmstudio-settings");
-    const anthropicSettings = document.getElementById("anthropic-settings");
+  private toggleProviderSettings(provider: AISettings["provider"]) {
+    const panels: Record<string, string> = {
+      lmstudio: "lmstudio-settings",
+      anthropic: "anthropic-settings",
+      hermes: "hermes-settings",
+    };
 
-    if (lmstudioSettings && anthropicSettings) {
-      if (provider === "lmstudio") {
-        lmstudioSettings.style.display = "block";
-        anthropicSettings.style.display = "none";
-      } else {
-        lmstudioSettings.style.display = "none";
-        anthropicSettings.style.display = "block";
+    for (const [name, id] of Object.entries(panels)) {
+      const element = document.getElementById(id);
+      if (element) {
+        element.style.display = name === provider ? "block" : "none";
       }
     }
   }
@@ -553,6 +635,26 @@ class AIBrowser {
     if (this.settings.anthropicModel) {
       (document.getElementById("anthropic-model") as HTMLSelectElement).value =
         this.settings.anthropicModel;
+    }
+
+    const hermesBaseUrl = document.getElementById(
+      "hermes-base-url"
+    ) as HTMLInputElement | null;
+    if (hermesBaseUrl) {
+      hermesBaseUrl.value =
+        this.settings.hermesBaseUrl || "http://127.0.0.1:8642/v1";
+    }
+    const hermesModel = document.getElementById(
+      "hermes-model"
+    ) as HTMLInputElement | null;
+    if (hermesModel) {
+      hermesModel.value = this.settings.hermesModel || "hermes-agent";
+    }
+    const hermesProfile = document.getElementById(
+      "hermes-profile"
+    ) as HTMLInputElement | null;
+    if (hermesProfile) {
+      hermesProfile.value = this.settings.hermesProfile || "";
     }
 
     (document.getElementById("temperature") as HTMLInputElement).value =
@@ -754,15 +856,62 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
   }
 
   /**
-   * Call the AI API (LM Studio or Anthropic)
+   * Call the AI API (LM Studio, Anthropic or Hermes)
    */
   private async callAI(messages: Message[]): Promise<string> {
     this.currentAbortController = new AbortController();
 
     if (this.settings.provider === "anthropic") {
       return await this.callAnthropicAPI(messages);
-    } else {
-      return await this.callLMStudioAPI(messages);
+    }
+    if (this.settings.provider === "hermes") {
+      return await this.callHermesAPI(messages);
+    }
+    return await this.callLMStudioAPI(messages);
+  }
+
+  /**
+   * Call the Hermes gateway through the main process.
+   * The renderer never fetches the gateway and never reads the API key.
+   */
+  private async callHermesAPI(messages: Message[]): Promise<string> {
+    const payload = [
+      { role: "system", content: HERMES_SYSTEM_PROMPT },
+      ...messages.map((m) => ({ role: m.role, content: m.content })),
+    ];
+
+    try {
+      const result = await window.electronAPI.hermes.chat({
+        baseUrl: this.settings.hermesBaseUrl || "http://127.0.0.1:8642/v1",
+        profile: this.settings.hermesProfile || "",
+        model: this.settings.hermesModel || "hermes-agent",
+        messages: payload,
+        temperature: this.settings.temperature,
+        maxTokens: this.settings.maxTokens,
+      });
+
+      if (result && result.iterationBudgetExhausted) {
+        this.addSystemMessage(
+          "Hermes hit its turn budget — the reply above is its wrap-up, not a full completion."
+        );
+      }
+
+      return result?.content ?? "";
+    } catch (error: any) {
+      const raw = String(error?.message || error || "Hermes request failed");
+      const message = raw.replace(
+        /^Error invoking remote method '[^']+':\s*(?:[A-Za-z]*Error:\s*)?/,
+        ""
+      );
+      if (
+        /abort|interrupt/i.test(message) ||
+        this.currentAbortController?.signal.aborted
+      ) {
+        const abortError = new Error("Request interrupted by user");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+      throw new Error(message);
     }
   }
 
@@ -1062,6 +1211,37 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
     statusDiv.style.color = "#92400e";
     statusDiv.textContent = "Testing connection...";
 
+    if (this.settings.provider === "hermes") {
+      try {
+        const result = await window.electronAPI.hermes.test({
+          baseUrl: this.settings.hermesBaseUrl || "",
+          profile: this.settings.hermesProfile || "",
+          model: this.settings.hermesModel || "",
+        });
+        if (result && result.ok) {
+          statusDiv.style.background = "#d1fae5";
+          statusDiv.style.color = "#065f46";
+          statusDiv.textContent = `✓ ${result.detail}`;
+        } else {
+          statusDiv.style.background = "#fee2e2";
+          statusDiv.style.color = "#991b1b";
+          statusDiv.textContent = `✗ Connection failed: ${
+            result?.detail || "unknown error"
+          }`;
+        }
+      } catch (error: any) {
+        console.error("[Test] Error:", error);
+        statusDiv.style.background = "#fee2e2";
+        statusDiv.style.color = "#991b1b";
+        statusDiv.textContent = `✗ Connection failed: ${error.message}`;
+      }
+
+      setTimeout(() => {
+        statusDiv.style.display = "none";
+      }, 8000);
+      return;
+    }
+
     try {
       const response = await fetch(this.settings.apiEndpoint, {
         method: "POST",
@@ -1234,6 +1414,10 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
    */
   private interruptCurrentOperation() {
     console.log("[Interrupt] User interrupted operation");
+
+    if (this.settings.provider === "hermes") {
+      window.electronAPI.hermes.abort();
+    }
 
     if (this.currentAbortController) {
       this.currentAbortController.abort();
