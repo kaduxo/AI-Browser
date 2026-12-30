@@ -17,6 +17,8 @@ import * as path from "path";
 import * as fs from "fs";
 import { exec } from "child_process";
 import { promisify } from "util";
+import * as http from "http";
+import * as crypto from "crypto";
 
 const execAsync = promisify(exec);
 
@@ -208,11 +210,8 @@ async function sendPageInfo() {
  */
 
 // Navigation controls
-ipcMain.handle("navigate-to", async (event, url: string) => {
-  if (!browserView) return;
-
-  // Basic URL validation and sanitization
-  let targetUrl = url.trim();
+function normalizeTargetUrl(url: string): string {
+  let targetUrl = String(url || "").trim();
 
   if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
     // Check if it's a valid domain or search query
@@ -223,8 +222,24 @@ ipcMain.handle("navigate-to", async (event, url: string) => {
       targetUrl = `https://duckduckgo.com/?q=${encodeURIComponent(targetUrl)}`;
     }
   }
+  return targetUrl;
+}
 
-  browserView.webContents.loadURL(targetUrl);
+async function navigateToUrl(url: string): Promise<string | null> {
+  if (!browserView) return null;
+  const targetUrl = normalizeTargetUrl(url);
+  await browserView.webContents.loadURL(targetUrl);
+  return browserView.webContents.getURL();
+}
+
+ipcMain.handle("navigate-to", async (event, url: string) => {
+  if (!browserView) return;
+  try {
+    await navigateToUrl(url);
+  } catch (error: any) {
+    // ERR_ABORTED on redirects is normal; log the rest
+    console.error("[Nav] loadURL failed:", error?.message || error);
+  }
 });
 
 ipcMain.handle("navigate-back", async () => {
@@ -248,15 +263,22 @@ ipcMain.handle("stop-loading", async () => {
 });
 
 // Page content extraction
-ipcMain.handle("get-page-content", async () => {
+async function extractPageContent(): Promise<{
+  url: string;
+  title: string;
+  content: string;
+} | null> {
   if (!browserView) return null;
 
   try {
     const url = browserView.webContents.getURL();
+    // Nothing loaded yet: executeJavaScript never resolves on a blank view
+    if (!url || url === "about:blank") return null;
     const title = browserView.webContents.getTitle();
 
     // Extract page text content
-    const content = await browserView.webContents.executeJavaScript(`
+    const content = await Promise.race([
+      browserView.webContents.executeJavaScript(`
       (function() {
         // Remove script and style elements
         const clone = document.body.cloneNode(true);
@@ -272,14 +294,20 @@ ipcMain.handle("get-page-content", async () => {
         // Limit to first 10000 characters to avoid huge payloads
         return text.substring(0, 10000);
       })();
-    `);
+    `),
+      new Promise<string>((_, reject) =>
+        setTimeout(() => reject(new Error("page read timed out")), 10000)
+      ),
+    ]);
 
     return { url, title, content };
   } catch (error) {
     console.error("Error extracting page content:", error);
     return null;
   }
-});
+}
+
+ipcMain.handle("get-page-content", async () => extractPageContent());
 
 // Get selected text
 ipcMain.handle("get-selected-text", async () => {
@@ -298,11 +326,15 @@ ipcMain.handle("get-selected-text", async () => {
 });
 
 // Execute JavaScript in page (with user approval)
-ipcMain.handle("execute-script", async (event, script: string) => {
+async function confirmAndRunScript(script: string): Promise<{
+  success: boolean;
+  result?: any;
+  error?: string;
+}> {
   if (!browserView) return { success: false, error: "No browser view" };
 
   try {
-    // Security: Show confirmation dialog
+    // Security: Show confirmation dialog (always, for every caller including remote tools)
     const result = await dialog.showMessageBox(mainWindow!, {
       type: "warning",
       title: "Execute Script",
@@ -327,7 +359,11 @@ ipcMain.handle("execute-script", async (event, script: string) => {
     console.error("Error executing script:", error);
     return { success: false, error: error.message };
   }
-});
+}
+
+ipcMain.handle("execute-script", async (event, script: string) =>
+  confirmAndRunScript(script)
+);
 
 // File operations (with user approval)
 ipcMain.handle("read-file", async () => {
@@ -724,13 +760,159 @@ ipcMain.handle("hermes-chat", async (event, args: any) => {
 });
 
 /**
+ * Phase 2 remote control
+ * Authenticated HTTP listener on this laptop's Tailscale address so Hermes on the
+ * gateway host can act on the open tab: navigate, read page text, run script.
+ * The script call always shows the same confirmation dialog as the UI path.
+ */
+
+const REMOTE_CONTROL_HOST =
+  process.env.AI_BROWSER_REMOTE_HOST || "127.0.0.1";
+const REMOTE_CONTROL_PORT = Number(process.env.AI_BROWSER_REMOTE_PORT || 8643);
+const REMOTE_BODY_LIMIT = 256 * 1024;
+
+function remoteTokenFile(): string {
+  return path.join(app.getPath("userData"), "remote-token.json");
+}
+
+function getRemoteToken(): string {
+  const file = remoteTokenFile();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (parsed && typeof parsed.token === "string" && parsed.token.length >= 32) {
+      return parsed.token;
+    }
+  } catch {}
+  const token = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(file, JSON.stringify({ token }), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.chmodSync(file, 0o600);
+  return token;
+}
+
+function tokenMatches(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function readRequestBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > REMOTE_BODY_LIMIT) {
+        reject(new Error("Request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function startRemoteControl(): void {
+  const token = getRemoteToken();
+  const server = http.createServer(async (req, res) => {
+    const finish = (code: number, body: any) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+
+    const auth = String(req.headers.authorization || "");
+    const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!tokenMatches(provided, token)) {
+      return finish(401, { error: "unauthorized" });
+    }
+
+    const pathname = (req.url || "").split("?")[0];
+    try {
+      if (req.method === "GET" && pathname === "/v1/page") {
+        const page = await extractPageContent();
+        if (!page) return finish(503, { error: "no page loaded" });
+        return finish(200, page);
+      }
+
+      if (req.method === "POST" && pathname === "/v1/navigate") {
+        const raw = await readRequestBody(req);
+        let parsed: any = {};
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch {
+          return finish(400, { error: "invalid JSON" });
+        }
+        if (!parsed || typeof parsed.url !== "string" || !parsed.url.trim()) {
+          return finish(400, { error: "url is required" });
+        }
+        const finalUrl = await navigateToUrl(parsed.url);
+        if (finalUrl === null) return finish(503, { error: "no browser view" });
+        return finish(200, { ok: true, url: finalUrl });
+      }
+
+      if (req.method === "POST" && pathname === "/v1/script") {
+        const raw = await readRequestBody(req);
+        let parsed: any = {};
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch {
+          return finish(400, { error: "invalid JSON" });
+        }
+        if (
+          !parsed ||
+          typeof parsed.script !== "string" ||
+          !parsed.script.trim()
+        ) {
+          return finish(400, { error: "script is required" });
+        }
+        const result = await confirmAndRunScript(parsed.script);
+        return finish(200, result);
+      }
+
+      return finish(404, { error: "not found" });
+    } catch (error: any) {
+      console.error("[Remote] request failed:", error?.message || error);
+      return finish(500, { error: error?.message || String(error) });
+    }
+  });
+
+  server.on("error", (error: any) => {
+    console.error("[Remote] listener error:", error?.message || error);
+  });
+  server.listen(REMOTE_CONTROL_PORT, REMOTE_CONTROL_HOST, () => {
+    console.log(
+      `[Remote] listening on http://${REMOTE_CONTROL_HOST}:${REMOTE_CONTROL_PORT}`
+    );
+  });
+}
+
+/**
  * App lifecycle
  */
 
-app.whenReady().then(() => {
-  setupAdBlocker();
-  createWindow();
-});
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    setupAdBlocker();
+    createWindow();
+    startRemoteControl();
+  });
+}
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") {

@@ -227,6 +227,25 @@ server over Tailscale.
   no network access to the gateway and never sees the key), with a 180 second
   timeout and an interrupt button that aborts the in-flight request
 
+### Remote control (Phase 2)
+
+The app exposes a small authenticated HTTP API on the laptop's Tailscale
+address so the Hermes agent on the gateway host can act on the open tab
+through its browser tools (`mcp_user_browser_navigate`,
+`mcp_user_browser_read_page`, `mcp_user_browser_run_script`).
+
+- Listener: `http://127.0.0.1:8643` by default; set `AI_BROWSER_REMOTE_HOST`
+  to this laptop's Tailscale address (or another interface IP) and
+  `AI_BROWSER_REMOTE_PORT` to change the port
+- Auth: `Authorization: Bearer <token>`; the token is generated on first start
+  and stored in `userData/remote-token.json` (mode `0600`), never in this repo
+- `GET /v1/page` — `{url, title, content}` of the open tab
+- `POST /v1/navigate` `{url}` — navigate the open tab (same URL normalization
+  as the address bar)
+- `POST /v1/script` `{script}` — always asks the user to confirm in a dialog
+  before running the script in the page
+- Single instance: launching the app again focuses the existing window
+
 ## Examples
 
 ### Example 1: Summarize a News Article

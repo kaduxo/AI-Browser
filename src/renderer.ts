@@ -42,13 +42,13 @@ interface Bookmark {
 // Frontend system prompt sent on Hermes calls only. Hermes layers this on top of
 // its own prompt, so the agent keeps its tools.
 const HERMES_SYSTEM_PROMPT = `You are answering inside AI Browser on the user's laptop.
-Your tools run on the Hermes gateway host, not on the laptop.
+Your tools run on the Hermes gateway host. The user's open browser tab on the laptop is controlled by these tools: mcp_user_browser_navigate, mcp_user_browser_read_page, mcp_user_browser_run_script. Use them to move that tab, read that page, or run page script (the user approves each script on their screen). Do not use any other browser tool for the user's open tab.
 The user message may include the open page title, URL, and selected text. Trust that block as the page they are looking at.
-When you need the browser to act on that window, emit one or more of these tokens, each on its own:
+When no browser tool is available, you can instead emit one or more of these tokens, each on its own:
 [ACTION:navigate:https://example.com]
 [ACTION:search:query]
 [ACTION:script:javascript]
-Do not wrap those tokens in quotes or markdown. After the browser runs them it will send you the next page. Use your own web and browser tools only for research that is not already the open tab.`;
+Do not wrap those tokens in quotes or markdown. After the browser runs an action token it will send you the next page. Use your own web tools only for research that is not already the open tab.`;
 
 class AIBrowser {
   private settings: AISettings;
