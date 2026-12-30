@@ -13,7 +13,8 @@
     "package": "npm run build && electron-forge package",
     "make": "npm run build && electron-forge make",
     "publish": "npm run build && electron-forge publish",
-    "lint": "echo 'No linting configured yet' && exit 0"
+    "lint": "echo 'No linting configured yet' && exit 0",
+    "test:python": "python3 -m unittest discover -s tests -v"
   },
   "keywords": [
     "electron",

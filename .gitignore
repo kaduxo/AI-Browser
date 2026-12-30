@@ -60,3 +60,7 @@ forge.config.js.backup
 # Application data
 userData/
 temp/
+
+# Python
+__pycache__/
+*.pyc

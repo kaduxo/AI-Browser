@@ -75,6 +75,22 @@ jobs:
           exit 1
         fi
 
+  python-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Python 3.x
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.x'
+
+    # Stdlib only: no third-party packages to install.
+    - name: Run MCP server tests
+      run: python3 -m unittest discover -s tests -v
+
   code-quality:
     runs-on: ubuntu-latest
 
@@ -104,14 +120,14 @@ jobs:
       run: node -e "require('./package.json')"
 
   notify-status:
-    needs: [build-and-test, code-quality]
+    needs: [build-and-test, code-quality, python-tests]
     runs-on: ubuntu-latest
     if: always()
 
     steps:
     - name: Build Status
       run: |
-        if [ "${{ needs.build-and-test.result }}" == "success" ] && [ "${{ needs.code-quality.result }}" == "success" ]; then
+        if [ "${{ needs.build-and-test.result }}" == "success" ] && [ "${{ needs.code-quality.result }}" == "success" ] && [ "${{ needs.python-tests.result }}" == "success" ]; then
           echo "✅ All checks passed!"
         else
           echo "❌ Some checks failed"

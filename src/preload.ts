@@ -56,6 +56,7 @@ export type TabSummary = {
   title: string;
   url: string;
   active: boolean;
+  favicon?: string | null;
 };
 
 export type TabsPayload = {
@@ -64,6 +65,14 @@ export type TabsPayload = {
 };
 
 export type TabCreateResult = TabsPayload & { tabId: string };
+
+// Layout types (slice 6: runtime sidebar/toolbar/tab-strip geometry)
+export type LayoutPatch = {
+  sidebarWidth?: number;
+  sidebarCollapsed?: boolean;
+  toolbarHeight?: number;
+  tabBarHeight?: number;
+};
 
 // Hermes chat types (slice 4: streaming + saved conversations)
 export type HermesChatMessage = { role: string; content: string };
@@ -137,6 +146,10 @@ const navigationAPI = {
   onPageInfoUpdated: (callback: (info: any) => void) => {
     ipcRenderer.on("page-info-updated", (event, info) => callback(info));
   },
+  // Slice 6: Ctrl/Cmd+L pressed anywhere (main-level shortcut) → focus url bar.
+  onFocusUrlBar: (callback: () => void) => {
+    ipcRenderer.on("focus-url-bar", () => callback());
+  },
 };
 
 // Tab manager API (slice 3: WebContentsView tabs)
@@ -148,8 +161,18 @@ const tabsAPI = {
     ipcRenderer.invoke("tab-close", id),
   select: (id: string): Promise<TabsPayload> =>
     ipcRenderer.invoke("tab-select", id),
+  // Slice 6: drag-reorder + reopen last closed tab
+  move: (id: string, index: number): Promise<TabsPayload> =>
+    ipcRenderer.invoke("tab-move", id, index),
+  reopen: (): Promise<TabsPayload> => ipcRenderer.invoke("tab-reopen"),
   onUpdated: (callback: (payload: TabsPayload) => void) =>
     ipcRenderer.on("browser-tabs-updated", (_event, payload) => callback(payload)),
+};
+
+// Layout API (slice 6: sidebar resize/collapse + toolbar/tab-strip height)
+const layoutAPI = {
+  set: (partial: LayoutPatch): Promise<{ ok: true }> =>
+    ipcRenderer.invoke("layout-set", partial),
 };
 
 // Page content API
@@ -264,6 +287,7 @@ const remoteAPI = {
 contextBridge.exposeInMainWorld("electronAPI", {
   navigation: navigationAPI,
   tabs: tabsAPI,
+  layout: layoutAPI,
   content: contentAPI,
   page: pageAPI,
   file: fileAPI,
@@ -280,6 +304,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 export interface ElectronAPI {
   navigation: typeof navigationAPI;
   tabs: typeof tabsAPI;
+  layout: typeof layoutAPI;
   content: typeof contentAPI;
   page: typeof pageAPI;
   file: typeof fileAPI;

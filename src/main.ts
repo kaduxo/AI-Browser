@@ -168,8 +168,17 @@ function createWindow() {
   // Handle window resize
   mainWindow.on("resize", updateBrowserViewBounds);
 
+  // Slice 6: keyboard shortcuts in the UI window (Ctrl/Cmd+T, W, Shift+T, L, R, F5)
+  mainWindow.webContents.on("before-input-event", (event, input) => {
+    handleShortcutInput(event, input);
+  });
+
   // Close every tab's webContents when the window goes away.
   mainWindow.on("closed", () => {
+    // Slice 6: flush the session snapshot while the tabs still exist, then drop
+    // the pending debounce so it can never overwrite the file with an empty one.
+    cancelPendingSessionSave();
+    saveSessionNow();
     for (const tab of tabs) {
       try {
         tab.view.webContents.close();
@@ -182,8 +191,8 @@ function createWindow() {
     mainWindow = null;
   });
 
-  // Startup: one blank tab instead of the old single BrowserView.
-  createTab();
+  // Startup: restore the saved session (slice 6) or one blank tab.
+  restoreSessionOrCreateTab();
 }
 
 /**
@@ -191,9 +200,75 @@ function createWindow() {
  * attached to mainWindow.contentView.
  */
 
-const TOOLBAR_HEIGHT = 60; // Navigation toolbar height
-const SIDEBAR_WIDTH = 450; // AI sidebar width
-const TAB_BAR_HEIGHT = 36; // Tab strip under the toolbar
+/**
+ * Slice 6: runtime layout state. The renderer drives these through the
+ * `layout-set` IPC (sidebar resize / collapse, toolbar and tab-strip height);
+ * main clamps them and recomputes the active view bounds.
+ */
+type LayoutState = {
+  toolbarHeight: number;
+  sidebarWidth: number;
+  tabBarHeight: number;
+  sidebarCollapsed: boolean;
+};
+
+const LAYOUT_LIMITS = {
+  toolbarHeight: { min: 48, max: 96 },
+  sidebarWidth: { min: 300, max: 640 },
+  tabBarHeight: { min: 28, max: 56 },
+};
+
+const layout: LayoutState = {
+  toolbarHeight: 60, // Navigation toolbar height
+  sidebarWidth: 450, // AI sidebar width
+  tabBarHeight: 36, // Tab strip under the toolbar
+  sidebarCollapsed: false,
+};
+
+function clampInt(value: number, min: number, max: number): number {
+  const rounded = Math.round(value);
+  if (!Number.isFinite(rounded)) return min;
+  return Math.min(Math.max(rounded, min), max);
+}
+
+/**
+ * Apply a partial layout patch from the renderer (clamped) and recompute the
+ * active tab's view bounds. Unknown / malformed fields are ignored.
+ */
+function applyLayoutPatch(partial: unknown): { ok: true } {
+  const patch =
+    partial && typeof partial === "object"
+      ? (partial as Record<string, unknown>)
+      : {};
+
+  if (typeof patch.sidebarWidth === "number" && Number.isFinite(patch.sidebarWidth)) {
+    layout.sidebarWidth = clampInt(
+      patch.sidebarWidth,
+      LAYOUT_LIMITS.sidebarWidth.min,
+      LAYOUT_LIMITS.sidebarWidth.max
+    );
+  }
+  if (typeof patch.sidebarCollapsed === "boolean") {
+    layout.sidebarCollapsed = patch.sidebarCollapsed;
+  }
+  if (typeof patch.toolbarHeight === "number" && Number.isFinite(patch.toolbarHeight)) {
+    layout.toolbarHeight = clampInt(
+      patch.toolbarHeight,
+      LAYOUT_LIMITS.toolbarHeight.min,
+      LAYOUT_LIMITS.toolbarHeight.max
+    );
+  }
+  if (typeof patch.tabBarHeight === "number" && Number.isFinite(patch.tabBarHeight)) {
+    layout.tabBarHeight = clampInt(
+      patch.tabBarHeight,
+      LAYOUT_LIMITS.tabBarHeight.min,
+      LAYOUT_LIMITS.tabBarHeight.max
+    );
+  }
+
+  updateBrowserViewBounds();
+  return { ok: true };
+}
 
 interface TabState {
   id: string; // "t1", "t2", ...
@@ -204,9 +279,20 @@ interface TabState {
   consoleEntries: ConsoleEntry[];
   networkEntries: NetworkEntry[];
   dialogs: PageDialog[];
+  // Slice 6: last favicon reported by the page (http/https/data only).
+  favicon: string | null;
+  // Slice 6: initial URL handed to createTab; fallback for session/close-reopen
+  // bookkeeping while the view has not committed a URL yet.
+  pendingUrl: string;
 }
 
-type TabSummary = { id: string; title: string; url: string; active: boolean };
+type TabSummary = {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+  favicon: string | null;
+};
 type TabsPayload = { tabs: TabSummary[]; activeTabId: string | null };
 
 let tabs: TabState[] = [];
@@ -484,7 +570,13 @@ function tabSummary(tab: TabState): TabSummary {
     url = "";
     title = "";
   }
-  return { id: tab.id, title, url, active: tab.id === activeTabId };
+  return {
+    id: tab.id,
+    title,
+    url,
+    active: tab.id === activeTabId,
+    favicon: tab.favicon || null,
+  };
 }
 
 function tabsPayload(): TabsPayload {
@@ -495,6 +587,9 @@ function tabsPayload(): TabsPayload {
 }
 
 function emitTabsUpdated(): void {
+  // Slice 6: every tab lifecycle change funnels through here, so the debounced
+  // session snapshot is scheduled from this one place.
+  scheduleSessionSave();
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try {
     mainWindow.webContents.send("browser-tabs-updated", tabsPayload());
@@ -526,8 +621,8 @@ function attachTabView(tab: TabState): void {
 }
 
 /**
- * Update the active tab's view bounds: below the 60 px toolbar plus the 36 px
- * tab strip, left of the 450 px sidebar.
+ * Update the active tab's view bounds: below the toolbar plus the tab strip
+ * (slice 6: runtime layout state), left of the sidebar (0 px when collapsed).
  */
 function updateBrowserViewBounds() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -535,12 +630,13 @@ function updateBrowserViewBounds() {
   if (!tab) return;
 
   const bounds = mainWindow.getBounds();
-  const top = TOOLBAR_HEIGHT + TAB_BAR_HEIGHT;
+  const top = layout.toolbarHeight + layout.tabBarHeight;
+  const sidebarWidth = layout.sidebarCollapsed ? 0 : layout.sidebarWidth;
 
   tab.view.setBounds({
     x: 0,
     y: top,
-    width: Math.max(0, bounds.width - SIDEBAR_WIDTH),
+    width: Math.max(0, bounds.width - sidebarWidth),
     height: Math.max(0, bounds.height - top),
   });
 }
@@ -591,6 +687,19 @@ function setupTabHandlers(tab: TabState): void {
     emitTabsUpdated();
     if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-title-updated", title);
+  });
+
+  // Slice 6: favicon capture (http/https/data only, first acceptable entry).
+  webContents.on("page-favicon-updated", (event, favicons) => {
+    const next = pickFaviconUrl(favicons);
+    if (!next || next === tab.favicon) return;
+    tab.favicon = next;
+    emitTabsUpdated();
+  });
+
+  // Slice 6: keyboard shortcuts work while focus is inside the page too.
+  webContents.on("before-input-event", (event, input) => {
+    handleShortcutInput(event, input);
   });
 
   // Security: page-initiated navigations stay on http(s) / about:blank.
@@ -666,6 +775,7 @@ function createTab(url?: string): TabState {
       javascript: true,
     },
   });
+  const wantedUrl = typeof url === "string" ? url.trim() : "";
   const tab: TabState = {
     id,
     view,
@@ -674,6 +784,8 @@ function createTab(url?: string): TabState {
     consoleEntries: [],
     networkEntries: [],
     dialogs: [],
+    favicon: null,
+    pendingUrl: wantedUrl,
   };
 
   const previous = getActiveTab();
@@ -686,7 +798,6 @@ function createTab(url?: string): TabState {
   updateBrowserViewBounds();
   emitTabsUpdated();
 
-  const wantedUrl = typeof url === "string" ? url.trim() : "";
   if (wantedUrl) {
     void navigateInternal(wantedUrl, tab).catch((error: any) => {
       console.error("[Tabs] initial navigation failed:", error?.message || error);
@@ -733,6 +844,8 @@ function closeTab(id: string): boolean {
   if (index === -1) return false;
 
   const closed = tabs[index];
+  // Slice 6: remember the last closed http(s) URL for Ctrl/Cmd+Shift+T.
+  rememberClosedTab(closed);
   tabs.splice(index, 1);
   detachTabView(closed);
   try {
@@ -762,6 +875,265 @@ function closeTab(id: string): boolean {
     void sendPageInfo();
   }
   return true;
+}
+
+/**
+ * Slice 6: tab move, favicons, closed-tab stack, session restore and
+ * keyboard shortcuts.
+ */
+
+/** Reorder the `tabs` array to the clamped `index` and emit the new order. */
+function moveTab(id: string, index: number): boolean {
+  const from = tabs.findIndex((tab) => tab.id === id);
+  if (from === -1) return false;
+  if (typeof index !== "number" || !Number.isFinite(index)) return false;
+
+  const to = clampInt(index, 0, Math.max(0, tabs.length - 1));
+  if (to === from) return true;
+
+  const [moved] = tabs.splice(from, 1);
+  tabs.splice(to, 0, moved);
+  emitTabsUpdated();
+  return true;
+}
+
+/** Current URL of a tab (falls back to the URL it was created with). */
+function tabUrl(tab: TabState): string {
+  try {
+    const current = String(tab.view.webContents.getURL() || "").trim();
+    if (current) return current;
+  } catch {
+    /* view already destroyed */
+  }
+  return tab.pendingUrl || "";
+}
+
+/** First http/https/data favicon URL, or null when none qualifies. */
+function pickFaviconUrl(favicons: unknown): string | null {
+  if (!Array.isArray(favicons)) return null;
+  for (const candidate of favicons) {
+    if (typeof candidate !== "string") continue;
+    const value = candidate.trim();
+    if (!value) continue;
+    let protocol = "";
+    if (value.slice(0, 5).toLowerCase() === "data:") {
+      protocol = "data:";
+    } else {
+      try {
+        protocol = new URL(value).protocol;
+      } catch {
+        continue;
+      }
+    }
+    if (protocol === "http:" || protocol === "https:" || protocol === "data:") {
+      return value;
+    }
+  }
+  return null;
+}
+
+// Closed-tab stack for Ctrl/Cmd+Shift+T (LIFO, http(s) only, max 20).
+const CLOSED_TAB_STACK_MAX = 20;
+const closedTabStack: string[] = [];
+
+function rememberClosedTab(tab: TabState): void {
+  const url = tabUrl(tab);
+  if (!isRestorableSessionUrl(url)) return;
+  closedTabStack.push(url);
+  if (closedTabStack.length > CLOSED_TAB_STACK_MAX) {
+    closedTabStack.splice(0, closedTabStack.length - CLOSED_TAB_STACK_MAX);
+  }
+}
+
+/** Reopen the most recently closed tab (new tab, selected). */
+function reopenLastClosedTab(): TabState | null {
+  const url = closedTabStack.pop();
+  if (!url) return null;
+  return createTab(url);
+}
+
+// Session restore: userData/session.json (0600), `{ urls, activeIndex }`.
+const SESSION_MAX_URLS = 20;
+const SESSION_SAVE_DEBOUNCE_MS = 500;
+
+type SessionSnapshot = { urls: string[]; activeIndex: number };
+
+function sessionFile(): string {
+  return path.join(app.getPath("userData"), "session.json");
+}
+
+/** Session restore only keeps plain web pages: http/https, never about:blank. */
+function isRestorableSessionUrl(raw: string): boolean {
+  const value = String(raw || "").trim();
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function collectSessionSnapshot(): SessionSnapshot {
+  const urls: string[] = [];
+  let activeIndex = 0;
+  let activeKept = false;
+  for (const tab of tabs) {
+    const url = tabUrl(tab);
+    if (!isRestorableSessionUrl(url)) continue;
+    if (tab.id === activeTabId) {
+      activeIndex = urls.length;
+      activeKept = true;
+    }
+    urls.push(url);
+    if (urls.length >= SESSION_MAX_URLS) break;
+  }
+  if (!activeKept) activeIndex = Math.min(activeIndex, Math.max(0, urls.length - 1));
+  return { urls, activeIndex };
+}
+
+function saveSessionNow(): void {
+  const file = sessionFile();
+  const snapshot = collectSessionSnapshot();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(snapshot, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+  } catch (error: any) {
+    console.error("[Session] Failed to save session:", error?.message || error);
+  }
+}
+
+let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelPendingSessionSave(): void {
+  if (sessionSaveTimer !== null) {
+    clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = null;
+  }
+}
+
+function scheduleSessionSave(): void {
+  cancelPendingSessionSave();
+  sessionSaveTimer = setTimeout(() => {
+    sessionSaveTimer = null;
+    saveSessionNow();
+  }, SESSION_SAVE_DEBOUNCE_MS);
+}
+
+function readSessionSnapshot(): SessionSnapshot | null {
+  try {
+    const raw = fs.readFileSync(sessionFile(), "utf8");
+    const parsed: any = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const rawUrls: unknown[] = Array.isArray(parsed.urls) ? parsed.urls : [];
+    const urls: string[] = [];
+    for (const entry of rawUrls) {
+      if (typeof entry !== "string") continue;
+      const value = entry.trim();
+      if (!isRestorableSessionUrl(value)) continue;
+      urls.push(value);
+      if (urls.length >= SESSION_MAX_URLS) break;
+    }
+    if (urls.length === 0) return null;
+    const rawIndex =
+      typeof parsed.activeIndex === "number" && Number.isFinite(parsed.activeIndex)
+        ? Math.trunc(parsed.activeIndex)
+        : 0;
+    const activeIndex = clampInt(rawIndex, 0, urls.length - 1);
+    return { urls, activeIndex };
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error("[Session] Failed to read session:", error?.message || error);
+    }
+    return null;
+  }
+}
+
+/** Startup: restore the saved session unless disabled, else one blank tab. */
+function restoreSessionOrCreateTab(): void {
+  const disabled = process.env.AI_BROWSER_NO_RESTORE === "1";
+  const snapshot = disabled ? null : readSessionSnapshot();
+  if (!snapshot || snapshot.urls.length === 0) {
+    createTab();
+    return;
+  }
+
+  const createdIds: string[] = [];
+  for (const url of snapshot.urls) {
+    createdIds.push(createTab(url).id);
+  }
+  const wantedId = createdIds[snapshot.activeIndex] || createdIds[0];
+  if (wantedId) selectTab(wantedId);
+}
+
+// Keyboard shortcuts (main-level, so they work while focus is in a page).
+
+type ShortcutAction =
+  | "new-tab"
+  | "close-tab"
+  | "reopen-tab"
+  | "focus-url-bar"
+  | "reload";
+
+function shortcutForInput(input: Electron.Input): ShortcutAction | null {
+  if (!input || input.type !== "keyDown" || input.isAutoRepeat) return null;
+  const record = input as unknown as Record<string, unknown>;
+  const pressed = String(record["key"] || "").toLowerCase();
+  if (pressed === "f5") return "reload";
+  const mod = !!(input.control || input.meta);
+  if (!mod) return null;
+  const shift = !!input.shift;
+  if (pressed === "t") return shift ? "reopen-tab" : "new-tab";
+  if (shift) return null;
+  if (pressed === "w") return "close-tab";
+  if (pressed === "l") return "focus-url-bar";
+  if (pressed === "r") return "reload";
+  return null;
+}
+
+function sendFocusUrlBar(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send("focus-url-bar");
+  } catch (error: any) {
+    console.error("[Shortcuts] focus-url-bar send failed:", error?.message || error);
+  }
+}
+
+function handleShortcutInput(event: Electron.Event, input: Electron.Input): void {
+  const action = shortcutForInput(input);
+  if (!action) return;
+
+  event.preventDefault();
+  switch (action) {
+    case "new-tab":
+      createTab();
+      break;
+    case "close-tab": {
+      const active = getActiveTab();
+      if (active) closeTab(active.id);
+      break;
+    }
+    case "reopen-tab":
+      reopenLastClosedTab();
+      break;
+    case "focus-url-bar":
+      sendFocusUrlBar();
+      break;
+    case "reload": {
+      const wc = activeWebContents();
+      if (wc) wc.reload();
+      break;
+    }
+  }
 }
 
 /**
@@ -1050,6 +1422,21 @@ ipcMain.handle("tab-select", async (event, id: string) => {
   selectTab(typeof id === "string" ? id : "");
   return tabsPayload();
 });
+
+// Slice 6: tab reorder, reopen last closed, runtime layout
+ipcMain.handle("tab-move", async (event, id: string, index: number) => {
+  moveTab(typeof id === "string" ? id : "", typeof index === "number" ? index : NaN);
+  return tabsPayload();
+});
+
+ipcMain.handle("tab-reopen", async () => {
+  reopenLastClosedTab();
+  return tabsPayload();
+});
+
+ipcMain.handle("layout-set", async (event, partial: any) =>
+  applyLayoutPatch(partial)
+);
 
 // Page content extraction
 async function extractPageContent(tab?: TabState | null): Promise<{

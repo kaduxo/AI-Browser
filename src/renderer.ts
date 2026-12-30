@@ -50,6 +50,7 @@ interface TabInfo {
   title: string;
   url: string;
   active: boolean;
+  favicon?: string | null;
 }
 
 interface TabsPayload {
@@ -62,7 +63,77 @@ interface TabsAPI {
   create: (url?: string) => Promise<unknown>;
   close: (id: string) => Promise<unknown>;
   select: (id: string) => Promise<unknown>;
+  move?: (id: string, index: number) => Promise<unknown>;
   onUpdated: (callback: (payload: TabsPayload) => void) => void;
+}
+
+// Slice 6: layout bridge (main owns the WebContentsView bounds; preload may lag).
+interface LayoutAPI {
+  set: (partial: {
+    sidebarWidth?: number;
+    sidebarCollapsed?: boolean;
+    toolbarHeight?: number;
+    tabBarHeight?: number;
+  }) => Promise<{ ok: boolean }>;
+}
+
+// Slice 6: navigation extras (Ctrl/Cmd+L focus shortcut relayed by main).
+interface NavigationExtrasAPI {
+  onFocusUrlBar?: (callback: () => void) => void;
+}
+
+// Slice 6: themes, sidebar bounds and toast helpers.
+type ThemeName = "midnight" | "aurora" | "daylight" | "solar" | "amoled";
+type ToastKind = "info" | "success" | "error";
+
+const THEMES: ThemeName[] = ["midnight", "aurora", "daylight", "solar", "amoled"];
+const THEME_LABELS: Record<ThemeName, string> = {
+  midnight: "Midnight",
+  aurora: "Aurora",
+  daylight: "Daylight",
+  solar: "Solar",
+  amoled: "AMOLED",
+};
+const LIGHT_THEMES: ThemeName[] = ["daylight", "solar"];
+const DEFAULT_THEME: ThemeName = "midnight";
+const SIDEBAR_MIN_WIDTH = 300;
+const SIDEBAR_MAX_WIDTH = 640;
+const SIDEBAR_DEFAULT_WIDTH = 450;
+const TOAST_DURATION_MS = 2500;
+
+function isThemeName(value: unknown): value is ThemeName {
+  return typeof value === "string" && (THEMES as string[]).includes(value);
+}
+
+/**
+ * Small auto-dismissing confirmation toast (bottom-right #toast-container).
+ * Built with textContent only — never innerHTML.
+ */
+function showToast(message: string, kind: ToastKind = "info"): void {
+  const container = document.getElementById("toast-container");
+  if (!container) return;
+
+  const toast = document.createElement("div");
+  toast.className = kind === "info" ? "toast" : `toast toast-${kind}`;
+  toast.setAttribute("role", "status");
+
+  const text = document.createElement("span");
+  text.textContent = message;
+  toast.appendChild(text);
+  container.appendChild(toast);
+
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    toast.classList.add("leaving");
+    window.setTimeout(() => {
+      if (toast.parentNode) toast.parentNode.removeChild(toast);
+    }, 220);
+  };
+
+  toast.addEventListener("click", dismiss);
+  window.setTimeout(dismiss, TOAST_DURATION_MS);
 }
 
 // Slice 4 streaming Hermes bridge (preload gains chatStream/onChunk/abort(requestId)).
@@ -245,6 +316,15 @@ class AIBrowser {
   private liveAssistantTextEl: HTMLElement | null = null;
   private liveAssistantText = "";
 
+  // Slice 6: theme, sidebar layout, tab-drag and progress-bar state
+  private theme: ThemeName = DEFAULT_THEME;
+  private sidebarWidth = SIDEBAR_DEFAULT_WIDTH;
+  private sidebarCollapsed = false;
+  private draggedTabId: string | null = null;
+  private draggedTabIndex: number | null = null;
+  private urlPulseTimer: number | null = null;
+  private navProgressTimer: number | null = null;
+
   constructor() {
     // Load settings from localStorage or use defaults
     this.settings = this.loadSettings();
@@ -255,6 +335,8 @@ class AIBrowser {
   }
 
   private init() {
+    this.setupSidebarLayout();
+    this.setupThemeUI();
     this.setupEventListeners();
     this.setupNavigationHandlers();
     this.setupTabBar();
@@ -564,36 +646,203 @@ class AIBrowser {
   }
 
   /**
-   * Load theme from localStorage
+   * Load the saved theme (ai-theme) and apply it to <html data-theme>.
    */
   private loadTheme() {
-    const darkMode = localStorage.getItem("dark-mode") === "true";
-    if (darkMode) {
-      document.body.classList.add("dark-mode");
-      this.updateThemeIcon();
+    const saved = localStorage.getItem("ai-theme");
+    this.applyTheme(isThemeName(saved) ? saved : DEFAULT_THEME, false);
+  }
+
+  private isLightTheme(theme: ThemeName): boolean {
+    return LIGHT_THEMES.includes(theme);
+  }
+
+  /**
+   * Apply one of the five themes; keeps #theme-select and the toggle icon in sync.
+   */
+  private applyTheme(theme: ThemeName, announce: boolean) {
+    const next = isThemeName(theme) ? theme : DEFAULT_THEME;
+    this.theme = next;
+    document.documentElement.setAttribute("data-theme", next);
+    localStorage.setItem("ai-theme", next);
+    const select = document.getElementById(
+      "theme-select"
+    ) as HTMLSelectElement | null;
+    if (select && select.value !== next) {
+      select.value = next;
+    }
+    this.updateThemeIcon();
+    if (announce) {
+      showToast(`Theme: ${THEME_LABELS[next]}`, "success");
     }
   }
 
   /**
-   * Toggle dark/light theme
+   * Cycle to the next theme from the sidebar theme button.
    */
   private toggleTheme() {
-    document.body.classList.toggle("dark-mode");
-    const isDark = document.body.classList.contains("dark-mode");
-    localStorage.setItem("dark-mode", isDark.toString());
-    this.updateThemeIcon();
+    const index = THEMES.indexOf(this.theme);
+    const next = THEMES[(index + 1) % THEMES.length];
+    this.applyTheme(next, true);
   }
 
   /**
-   * Update theme toggle icon
+   * Update theme toggle icon (sun for light themes, moon for dark ones).
    */
   private updateThemeIcon() {
     const themeBtn = document.getElementById("theme-toggle");
     if (themeBtn) {
-      themeBtn.textContent = document.body.classList.contains("dark-mode")
-        ? "☀️"
-        : "🌙";
+      themeBtn.textContent = this.isLightTheme(this.theme) ? "☀️" : "🌙";
+      themeBtn.title = `Theme: ${THEME_LABELS[this.theme]} (click to cycle)`;
     }
+  }
+
+  /**
+   * Wire the Appearance card's #theme-select.
+   */
+  private setupThemeUI() {
+    const select = document.getElementById(
+      "theme-select"
+    ) as HTMLSelectElement | null;
+    select?.addEventListener("change", () => {
+      const value = select.value;
+      this.applyTheme(isThemeName(value) ? value : DEFAULT_THEME, true);
+    });
+  }
+
+  /**
+   * Resolve the layout bridge through unknown (preload may lag behind).
+   */
+  private layoutApi(): LayoutAPI | null {
+    const api = window.electronAPI as unknown as
+      | { layout?: LayoutAPI }
+      | undefined;
+    return api && api.layout && typeof api.layout.set === "function"
+      ? api.layout
+      : null;
+  }
+
+  private clampSidebarWidth(width: number): number {
+    if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+    return Math.min(
+      SIDEBAR_MAX_WIDTH,
+      Math.max(SIDEBAR_MIN_WIDTH, Math.round(width))
+    );
+  }
+
+  /**
+   * Tell main the sidebar geometry so it can resize the WebContentsView.
+   */
+  private pushLayout(): void {
+    const api = this.layoutApi();
+    if (!api) return;
+    try {
+      const pending = api.set({
+        sidebarWidth: this.sidebarWidth,
+        sidebarCollapsed: this.sidebarCollapsed,
+      });
+      if (pending && typeof pending.catch === "function") {
+        pending.catch((error: unknown) =>
+          console.error("[Layout] set failed:", error)
+        );
+      }
+    } catch (error) {
+      console.error("[Layout] set failed:", error);
+    }
+  }
+
+  /**
+   * Keep the CSS variables/classes and the #sidebar-toggle button in sync.
+   */
+  private applySidebarLayout(sync: boolean): void {
+    document.documentElement.style.setProperty(
+      "--sidebar-width",
+      `${this.sidebarWidth}px`
+    );
+    document.body.classList.toggle("sidebar-collapsed", this.sidebarCollapsed);
+    const toggle = document.getElementById("sidebar-toggle");
+    if (toggle) {
+      const label = this.sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
+      toggle.textContent = this.sidebarCollapsed ? "◧" : "◨";
+      toggle.title = label;
+      toggle.setAttribute("aria-label", label);
+      toggle.setAttribute("aria-expanded", this.sidebarCollapsed ? "false" : "true");
+    }
+    if (sync) this.pushLayout();
+  }
+
+  /**
+   * Restore ai-sidebar-width / ai-sidebar-collapsed, wire the collapse button
+   * and the drag handle, and sync the persisted width to main once.
+   */
+  private setupSidebarLayout(): void {
+    const savedWidth = parseInt(
+      localStorage.getItem("ai-sidebar-width") || "",
+      10
+    );
+    this.sidebarWidth = this.clampSidebarWidth(
+      Number.isFinite(savedWidth) ? savedWidth : SIDEBAR_DEFAULT_WIDTH
+    );
+    this.sidebarCollapsed =
+      localStorage.getItem("ai-sidebar-collapsed") === "true";
+    this.applySidebarLayout(true);
+
+    document.getElementById("sidebar-toggle")?.addEventListener("click", () => {
+      this.sidebarCollapsed = !this.sidebarCollapsed;
+      localStorage.setItem(
+        "ai-sidebar-collapsed",
+        this.sidebarCollapsed ? "true" : "false"
+      );
+      this.applySidebarLayout(true);
+    });
+
+    const resizer = document.getElementById("sidebar-resizer");
+    resizer?.addEventListener("mousedown", (event) => {
+      if (event.button !== 0 || this.sidebarCollapsed) return;
+      event.preventDefault();
+      this.startSidebarResize(event.clientX);
+    });
+    resizer?.addEventListener("dblclick", () => {
+      this.setSidebarWidth(SIDEBAR_DEFAULT_WIDTH, false);
+      this.persistSidebarWidth();
+      this.pushLayout();
+    });
+  }
+
+  private persistSidebarWidth(): void {
+    localStorage.setItem("ai-sidebar-width", String(this.sidebarWidth));
+  }
+
+  private setSidebarWidth(width: number, sync: boolean): void {
+    const next = this.clampSidebarWidth(width);
+    this.sidebarWidth = next;
+    document.documentElement.style.setProperty("--sidebar-width", `${next}px`);
+    if (sync) this.pushLayout();
+  }
+
+  /**
+   * Drag-resize the sidebar (it sits on the right, so dragging left widens it).
+   * Every move syncs main so the native view never lags over the cursor.
+   */
+  private startSidebarResize(startX: number): void {
+    const startWidth = this.sidebarWidth;
+    document.body.classList.add("resizing");
+
+    const onMove = (move: MouseEvent): void => {
+      this.setSidebarWidth(startWidth + (startX - move.clientX), true);
+    };
+    const cleanup = (): void => {
+      document.body.classList.remove("resizing");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", cleanup);
+      window.removeEventListener("blur", cleanup);
+      this.persistSidebarWidth();
+      this.pushLayout();
+    };
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", cleanup);
+    window.addEventListener("blur", cleanup);
   }
 
   /**
@@ -634,6 +883,7 @@ class AIBrowser {
     this.saveBookmarks();
     this.updateBookmarksList();
     this.addSystemMessage(`Bookmarked: ${bookmark.title}`);
+    showToast("Bookmark saved", "success");
   }
 
   /**
@@ -643,10 +893,11 @@ class AIBrowser {
     this.bookmarks = this.bookmarks.filter((b) => b.id !== id);
     this.saveBookmarks();
     this.updateBookmarksList();
+    showToast("Bookmark removed");
   }
 
   /**
-   * Update bookmarks list UI
+   * Update bookmarks list UI (DOM APIs + themed classes only)
    */
   private updateBookmarksList() {
     const listContainer = document.getElementById("bookmarks-list");
@@ -656,8 +907,7 @@ class AIBrowser {
 
     if (this.bookmarks.length === 0) {
       const empty = document.createElement("p");
-      empty.style.color = "#6b7280";
-      empty.style.fontSize = "14px";
+      empty.className = "bookmarks-empty";
       empty.textContent =
         "No bookmarks yet. Click ⭐ Bookmark to save the current page.";
       listContainer.appendChild(empty);
@@ -669,39 +919,23 @@ class AIBrowser {
       item.className = "bookmark-item";
       item.dataset.url = bookmark.url;
       item.dataset.id = bookmark.id;
-      item.style.padding = "12px";
-      item.style.background = "white";
-      item.style.border = "1px solid #e5e7eb";
-      item.style.borderRadius = "6px";
-      item.style.display = "flex";
-      item.style.alignItems = "center";
-      item.style.gap = "8px";
-      item.style.cursor = "pointer";
+      item.title = bookmark.url;
 
       const star = document.createElement("span");
-      star.style.fontSize = "16px";
+      star.className = "bookmark-star";
       star.textContent = "⭐";
       item.appendChild(star);
 
       const textWrap = document.createElement("div");
-      textWrap.style.flex = "1";
-      textWrap.style.minWidth = "0";
+      textWrap.className = "bookmark-info";
 
       const titleEl = document.createElement("div");
-      titleEl.style.fontWeight = "500";
-      titleEl.style.fontSize = "14px";
-      titleEl.style.whiteSpace = "nowrap";
-      titleEl.style.overflow = "hidden";
-      titleEl.style.textOverflow = "ellipsis";
+      titleEl.className = "bookmark-title";
       titleEl.textContent = bookmark.title;
       textWrap.appendChild(titleEl);
 
       const urlEl = document.createElement("div");
-      urlEl.style.fontSize = "12px";
-      urlEl.style.color = "#6b7280";
-      urlEl.style.whiteSpace = "nowrap";
-      urlEl.style.overflow = "hidden";
-      urlEl.style.textOverflow = "ellipsis";
+      urlEl.className = "bookmark-url";
       urlEl.textContent = bookmark.url;
       textWrap.appendChild(urlEl);
 
@@ -709,10 +943,10 @@ class AIBrowser {
 
       const deleteBtn = document.createElement("button");
       deleteBtn.type = "button";
-      deleteBtn.className = "btn btn-secondary";
-      deleteBtn.style.padding = "4px 8px";
-      deleteBtn.style.fontSize = "12px";
+      deleteBtn.className = "btn btn-secondary bookmark-delete";
       deleteBtn.textContent = "🗑️";
+      deleteBtn.title = "Remove bookmark";
+      deleteBtn.setAttribute("aria-label", "Remove bookmark");
       deleteBtn.addEventListener("click", (e) => {
         e.stopPropagation();
         this.removeBookmark(bookmark.id);
@@ -743,11 +977,64 @@ class AIBrowser {
       if (reloadBtn) {
         reloadBtn.textContent = loading ? "✕" : "↻";
       }
+      this.setNavProgress(loading);
     });
 
     window.electronAPI.navigation.onPageInfoUpdated((info) => {
       this.currentPageContext = info;
     });
+
+    // Slice 6: Ctrl/Cmd+L from main focuses + selects the URL bar (guarded).
+    const navigation = window.electronAPI
+      .navigation as unknown as NavigationExtrasAPI;
+    if (navigation && typeof navigation.onFocusUrlBar === "function") {
+      navigation.onFocusUrlBar(() => this.focusUrlBar());
+    }
+  }
+
+  /**
+   * Focus and select the URL bar with a short ring pulse.
+   */
+  private focusUrlBar(): void {
+    const input = document.getElementById("url-input") as HTMLInputElement | null;
+    if (!input) return;
+    input.focus();
+    input.select();
+    input.classList.remove("pulse");
+    void input.getBoundingClientRect();
+    input.classList.add("pulse");
+    if (this.urlPulseTimer !== null) {
+      window.clearTimeout(this.urlPulseTimer);
+    }
+    this.urlPulseTimer = window.setTimeout(() => {
+      input.classList.remove("pulse");
+      this.urlPulseTimer = null;
+    }, 650);
+  }
+
+  /**
+   * Drive the thin #nav-progress loading bar from browser-loading events.
+   */
+  private setNavProgress(loading: boolean): void {
+    const bar = document.getElementById("nav-progress");
+    if (!bar) return;
+    if (this.navProgressTimer !== null) {
+      window.clearTimeout(this.navProgressTimer);
+      this.navProgressTimer = null;
+    }
+    if (loading) {
+      bar.classList.remove("done");
+      bar.classList.add("active");
+      bar.setAttribute("aria-hidden", "false");
+      return;
+    }
+    bar.classList.remove("active");
+    bar.classList.add("done");
+    bar.setAttribute("aria-hidden", "true");
+    this.navProgressTimer = window.setTimeout(() => {
+      bar.classList.remove("done");
+      this.navProgressTimer = null;
+    }, 300);
   }
 
   /**
@@ -779,6 +1066,7 @@ class AIBrowser {
   /**
    * Render one pill per tab plus the "+" new-tab button.
    * Built with DOM APIs only (textContent) — never innerHTML.
+   * Slice 6: favicon + letter fallback, middle-click close, HTML5 drag reorder.
    */
   private renderTabs(payload: TabsPayload | null | undefined) {
     const container = document.getElementById("tab-bar");
@@ -787,24 +1075,27 @@ class AIBrowser {
       payload && Array.isArray(payload.tabs) ? payload.tabs : [];
 
     container.textContent = "";
+    this.draggedTabId = null;
+    this.draggedTabIndex = null;
 
-    for (const tab of tabs) {
-      if (!tab || typeof tab.id !== "string") continue;
+    tabs.forEach((tab, index) => {
+      if (!tab || typeof tab.id !== "string") return;
 
+      const label = (tab.title || tab.url || "New Tab").trim() || "New Tab";
       const pill = document.createElement("div");
       pill.className = tab.active ? "tab-pill active" : "tab-pill";
-      pill.title = tab.url || tab.title || "New Tab";
+      pill.title = tab.url ? `${label}\n${tab.url}` : label;
+      pill.dataset.tabId = tab.id;
       pill.setAttribute("role", "tab");
       pill.setAttribute("aria-selected", tab.active ? "true" : "false");
-      pill.addEventListener("click", () => {
-        void this.runTabAction((api) => api.select(tab.id));
-      });
+      pill.tabIndex = 0;
 
-      const label = document.createElement("span");
-      label.className = "tab-title";
-      const text = (tab.title || tab.url || "New Tab").trim();
-      label.textContent = text || "New Tab";
-      pill.appendChild(label);
+      pill.appendChild(this.buildTabFavicon(tab, label));
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "tab-title";
+      labelEl.textContent = label;
+      pill.appendChild(labelEl);
 
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
@@ -818,8 +1109,83 @@ class AIBrowser {
       });
       pill.appendChild(closeBtn);
 
+      pill.addEventListener("click", () => {
+        void this.runTabAction((api) => api.select(tab.id));
+      });
+
+      pill.addEventListener("keydown", (event) => {
+        if (event.target !== pill) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          void this.runTabAction((api) => api.select(tab.id));
+        }
+      });
+
+      // Middle-click closes the tab.
+      pill.addEventListener("auxclick", (event) => {
+        if (event.button !== 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.runTabAction((api) => api.close(tab.id));
+      });
+
+      // HTML5 drag reorder -> tabs.move(id, index)
+      pill.draggable = true;
+      pill.addEventListener("dragstart", (event) => {
+        this.draggedTabId = tab.id;
+        this.draggedTabIndex = index;
+        pill.classList.add("dragging");
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", tab.id);
+        }
+      });
+      pill.addEventListener("dragend", () => {
+        pill.classList.remove("dragging");
+        this.draggedTabId = null;
+        this.draggedTabIndex = null;
+        this.clearDropMarkers(container);
+      });
+      pill.addEventListener("dragover", (event) => {
+        if (!this.draggedTabId || this.draggedTabId === tab.id) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        const rect = pill.getBoundingClientRect();
+        const after = event.clientX > rect.left + rect.width / 2;
+        this.clearDropMarkers(container);
+        pill.classList.add(after ? "drop-after" : "drop-before");
+      });
+      pill.addEventListener("dragleave", () => {
+        pill.classList.remove("drop-before", "drop-after");
+      });
+      pill.addEventListener("drop", (event) => {
+        event.preventDefault();
+        const fromId =
+          this.draggedTabId ||
+          (event.dataTransfer ? event.dataTransfer.getData("text/plain") : "");
+        const fromIndex = this.draggedTabIndex;
+        const rect = pill.getBoundingClientRect();
+        const after = event.clientX > rect.left + rect.width / 2;
+        let targetIndex = after ? index + 1 : index;
+        if (fromIndex !== null && fromIndex < targetIndex) targetIndex -= 1;
+        targetIndex = Math.max(0, targetIndex);
+
+        pill.classList.remove("dragging", "drop-before", "drop-after");
+        this.clearDropMarkers(container);
+        this.draggedTabId = null;
+        this.draggedTabIndex = null;
+
+        if (!fromId || fromId === tab.id) return;
+        if (fromIndex !== null && targetIndex === fromIndex) return;
+        void this.runTabAction((api) => {
+          const move = api.move;
+          if (typeof move !== "function") return Promise.resolve(null);
+          return move(fromId, targetIndex);
+        });
+      });
+
       container.appendChild(pill);
-    }
+    });
 
     const newBtn = document.createElement("button");
     newBtn.type = "button";
@@ -831,6 +1197,74 @@ class AIBrowser {
       void this.runTabAction((api) => api.create());
     });
     container.appendChild(newBtn);
+  }
+
+  private clearDropMarkers(container: HTMLElement): void {
+    container
+      .querySelectorAll(".tab-pill.drop-before, .tab-pill.drop-after")
+      .forEach((el) => {
+        el.classList.remove("drop-before", "drop-after");
+      });
+  }
+
+  private isSafeFavicon(value: unknown): value is string {
+    return (
+      typeof value === "string" && /^(https?:|data:)/i.test(value.trim())
+    );
+  }
+
+  private faviconHue(text: string): number {
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      hash = (hash * 31 + text.charCodeAt(i)) % 360;
+    }
+    return hash;
+  }
+
+  private tabFallbackLetter(title: string, url: string): string {
+    const source = (title || url || "")
+      .replace(/^https?:\/\//i, "")
+      .replace(/^www\./i, "")
+      .trim();
+    const match = source.match(/[A-Za-z0-9]/);
+    return match ? match[0].toUpperCase() : "•";
+  }
+
+  /**
+   * Build the 16px tab favicon: <img> when main sent a safe favicon URL,
+   * otherwise (and on load error) a colored dot with the first letter.
+   */
+  private buildTabFavicon(tab: TabInfo, label: string): HTMLElement {
+    const wrap = document.createElement("span");
+    wrap.className = "tab-favicon";
+
+    const fallback = document.createElement("span");
+    fallback.className = "tab-favicon-fallback";
+    fallback.textContent = this.tabFallbackLetter(label, tab.url || "");
+    fallback.style.background = `hsl(${this.faviconHue(
+      label || tab.id || "tab"
+    )} 62% 50%)`;
+    wrap.appendChild(fallback);
+
+    const favicon = tab.favicon;
+    if (this.isSafeFavicon(favicon)) {
+      const img = document.createElement("img");
+      img.className = "tab-favicon-img";
+      img.width = 16;
+      img.height = 16;
+      img.alt = "";
+      img.draggable = false;
+      img.referrerPolicy = "no-referrer";
+      fallback.style.display = "none";
+      img.addEventListener("error", () => {
+        img.remove();
+        fallback.style.display = "inline-flex";
+      });
+      img.src = favicon.trim();
+      wrap.appendChild(img);
+    }
+
+    return wrap;
   }
 
   /**
@@ -1310,7 +1744,7 @@ class AIBrowser {
     if (conversations.length === 0) {
       const empty = document.createElement("div");
       empty.className = "history-empty";
-      empty.textContent = emptyMessage || "No saved conversations yet.";
+      empty.textContent = emptyMessage || "No saved conversations yet";
       panel.appendChild(empty);
       return;
     }
@@ -1503,7 +1937,7 @@ class AIBrowser {
       if (lines.length === 0) {
         const empty = document.createElement("div");
         empty.className = "activity-line activity-empty";
-        empty.textContent = "No activity logged yet.";
+        empty.textContent = "No activity yet";
         container.appendChild(empty);
         return;
       }
@@ -1615,14 +2049,17 @@ class AIBrowser {
       const result = await api.revoke(key);
       if (result && result.ok === false) {
         this.addSystemMessage("Could not revoke that allowed action");
+        showToast("Could not revoke allowed action", "error");
       } else {
         this.addSystemMessage("Allowed action revoked");
+        showToast("Allowed action revoked", "success");
       }
     } catch (error: any) {
       console.error("[Activity] permissions.revoke failed:", error);
       this.addSystemMessage(
         `Could not revoke allowed action: ${error?.message || "unknown error"}`
       );
+      showToast("Could not revoke allowed action", "error");
     }
     await this.refreshActivityRules();
   }
@@ -1841,6 +2278,10 @@ class AIBrowser {
 
     const copyBtn = document.getElementById("rc-token-copy");
     if (copyBtn) copyBtn.textContent = copied ? "Copied" : "Copy failed";
+    showToast(
+      copied ? "Token copied to clipboard" : "Could not copy token",
+      copied ? "success" : "error"
+    );
     this.addSystemMessage(
       copied
         ? "Token copied to clipboard"
@@ -2510,6 +2951,18 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
   }
 
   /**
+   * Paint the connection test bubble using themed data-state colors.
+   */
+  private setConnectionStatus(
+    statusDiv: HTMLElement,
+    state: "pending" | "ok" | "error",
+    text: string
+  ): void {
+    statusDiv.dataset.state = state;
+    statusDiv.textContent = text;
+  }
+
+  /**
    * Test connection to LM Studio
    */
   private async testConnection() {
@@ -2517,9 +2970,7 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
     if (!statusDiv) return;
 
     statusDiv.style.display = "block";
-    statusDiv.style.background = "#fef3c7";
-    statusDiv.style.color = "#92400e";
-    statusDiv.textContent = "Testing connection...";
+    this.setConnectionStatus(statusDiv, "pending", "Testing connection...");
 
     if (this.settings.provider === "hermes") {
       try {
@@ -2529,21 +2980,21 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
           model: this.settings.hermesModel || "",
         });
         if (result && result.ok) {
-          statusDiv.style.background = "#d1fae5";
-          statusDiv.style.color = "#065f46";
-          statusDiv.textContent = `✓ ${result.detail}`;
+          this.setConnectionStatus(statusDiv, "ok", `✓ ${result.detail}`);
         } else {
-          statusDiv.style.background = "#fee2e2";
-          statusDiv.style.color = "#991b1b";
-          statusDiv.textContent = `✗ Connection failed: ${
-            result?.detail || "unknown error"
-          }`;
+          this.setConnectionStatus(
+            statusDiv,
+            "error",
+            `✗ Connection failed: ${result?.detail || "unknown error"}`
+          );
         }
       } catch (error: any) {
         console.error("[Test] Error:", error);
-        statusDiv.style.background = "#fee2e2";
-        statusDiv.style.color = "#991b1b";
-        statusDiv.textContent = `✗ Connection failed: ${error.message}`;
+        this.setConnectionStatus(
+          statusDiv,
+          "error",
+          `✗ Connection failed: ${error.message}`
+        );
       }
 
       setTimeout(() => {
@@ -2566,19 +3017,21 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       });
 
       if (response.ok) {
-        statusDiv.style.background = "#d1fae5";
-        statusDiv.style.color = "#065f46";
-        statusDiv.textContent = "✓ Connection successful!";
+        this.setConnectionStatus(statusDiv, "ok", "✓ Connection successful!");
       } else {
-        statusDiv.style.background = "#fee2e2";
-        statusDiv.style.color = "#991b1b";
-        statusDiv.textContent = `✗ Connection failed: ${response.status} ${response.statusText}`;
+        this.setConnectionStatus(
+          statusDiv,
+          "error",
+          `✗ Connection failed: ${response.status} ${response.statusText}`
+        );
       }
     } catch (error: any) {
       console.error("[Test] Error:", error);
-      statusDiv.style.background = "#fee2e2";
-      statusDiv.style.color = "#991b1b";
-      statusDiv.textContent = `✗ Connection failed: ${error.message}`;
+      this.setConnectionStatus(
+        statusDiv,
+        "error",
+        `✗ Connection failed: ${error.message}`
+      );
     }
 
     setTimeout(() => {

@@ -117,6 +117,10 @@ ai-browser/
 │   ├── preload.ts       # Secure IPC bridge
 │   ├── renderer.ts      # UI logic and AI integration
 │   └── index.html       # Application UI
+├── mcp/
+│   └── ai-browser-mcp.py # Stdio MCP server for the 19 agent tools
+├── tests/
+│   └── test_mcp.py      # Stdlib unittest suite for the MCP server
 ├── dist/                # Compiled JavaScript (auto-generated)
 ├── package.json
 ├── tsconfig.json
@@ -131,6 +135,8 @@ ai-browser/
 - **`npm run dev`**: Build and run in development mode
 - **`npm run watch`**: Watch mode for TypeScript compilation
 - **`npm run clean`**: Remove compiled files
+- **`npm run test:python`**: Run the MCP server test suite (stdlib unittest,
+  no npm install needed)
 
 ### Development Tips
 
@@ -247,24 +253,30 @@ through its browser tools (`mcp_user_browser_navigate`,
   before running the script in the page
 - Single instance: launching the app again focuses the existing window
 
-### Agent capabilities (slice 4)
+### Agent capabilities
 
 - **Permission tiers**: every page tool goes through one permission layer in
   the main process. `read_only` (`snapshot`, `read_page`, `wait_for`, `scroll`,
-  `hover`, `highlight`, `tabs list`) runs without a dialog; `state_changing`
-  (`click`, `type`, `press_key`, `navigate`, `search`, `go_back`, `go_forward`,
-  `reload`, `select_option`, `tabs new/select/close`) asks for native approval
-  unless auto-approve is on; `sensitive` (`script`) always asks. An approval
-  can be remembered for the session for a `(tool, host)` pair.
-- **Audit log**: every decision (`auto`, `allowed`, `denied`, `allowlisted`,
+  `hover`, `highlight`, `screenshot`, `find`, `console`, `network`, `tabs list`)
+  runs without a dialog; `state_changing` (`click`, `type`, `press_key`,
+  `navigate`, `search`, `go_back`, `go_forward`, `reload`, `select_option`,
+  `tabs new/select/close`) asks for native approval unless auto-approve is on;
+  `sensitive` (`script`, `upload_file`) always asks.
+- **Persistent permission rules**: an approval remembered for the session can
+  be saved for a `(tool, host)` pair. Rules live in
+  `userData/permission-rules.json` (mode `0600`), are consulted before any
+  dialog on later calls (audit decision `rule`), and are listed with a
+  **Revoke** button in the **Activity** panel ("Allowed actions").
+- **Audit log**: every decision (`auto`, `allowed`, `denied`, `rule`,
   `approval_timeout`) is appended to `userData/audit-log.jsonl` (mode `0600`,
   rotated to `audit-log.jsonl.1` at 2 MB). Typed text and secret-looking
   fields are redacted before writing.
 - **Multi-tab**: `window.electronAPI.tabs` (`list`, `create`, `close`,
-  `select`, `onUpdated`) drives tabs backed by `WebContentsView`. Every page
-  tool accepts an optional `tabId` (defaults to the active tab); the `tabs`
-  tool (`{"op":"list"|"new"|"select"|"close"}`) lets the agent manage tabs.
-  Element refs (`e1`, `e2`, …) are per tab and come from a snapshot on it.
+  `select`, `move`, `reopen`, `onUpdated`) drives tabs backed by
+  `WebContentsView`. Every page tool accepts an optional `tabId` (defaults to
+  the active tab); the `tabs` tool (`{"op":"list"|"new"|"select"|"close"}`)
+  lets the agent manage tabs. Element refs (`e1`, `e2`, …) are per tab and
+  come from a snapshot on it.
 - **Structured action loop**: in agent mode the model replies with a fenced
   `action` block holding one JSON action object or an array; the renderer runs
   them through `page.runAction`, feeds the JSON results back, and repeats
@@ -279,6 +291,132 @@ through its browser tools (`mcp_user_browser_navigate`,
   chars, files mode `0600`, ids validated against `^[A-Za-z0-9_-]{1,64}$`).
 - **Activity log**: the **Activity** button shows the tail of the audit log
   (`page.auditTail()`, last 100 lines) as plain text rows.
+
+### Agent tools (19)
+
+All tools are callable from the MCP server in [`mcp/`](#mcp-server) or through
+the app's `POST /v1/tool` endpoint.
+
+| Tool | What it does |
+|------|--------------|
+| `snapshot` | Accessibility/DOM snapshot: URL, title, snapshot id, numbered refs (`e1`, `e2`, …) and visible text |
+| `click` | Click by snapshot ref, CSS selector or visible text |
+| `type` | Type into an input/textarea/contenteditable (optional clear/submit) |
+| `press_key` | Send a key press (Enter, Tab, Escape, arrows, single character) |
+| `scroll` | Scroll up/down/top/bottom or an element into view |
+| `wait_for` | Wait for text, text to disappear, a selector, or a URL substring |
+| `navigate` | Go to a URL; returns the final URL and title |
+| `search` | Web search in the tab (DuckDuckGo results) |
+| `read_page` | URL, title and visible text of the tab |
+| `run_script` | Run JavaScript in the page (always asks for approval) |
+| `highlight` | Briefly outline an element |
+| `hover` | Hover an element |
+| `select_option` | Pick an option in a `<select>` by value |
+| `tabs` | List, open, close or select tabs |
+| `screenshot` | Save a PNG of the viewport, or clip to a snapshot ref (+16 px margin); returns path, size and pixel dimensions |
+| `find` | Find visible text (case-insensitive) or CSS selector matches with tag, text and refs |
+| `console` | Read the tab's last 200 console messages (`level`, `text`, `timestamp`); `clear: true` empties the buffer |
+| `network` | Read the tab's last 100 network requests (newest first): method, URL, status, resource type, optional URL substring filter |
+| `upload_file` | Attach a local file (absolute path, max 10 MB) to a `<input type=file>` identified by a snapshot ref; always asks for approval |
+
+- **Auto-handled JS dialogs**: `alert`, `confirm` and `prompt` raised by a page
+  never block the agent. They are resolved automatically (accept, with `prompt`
+  answered by its default value) and reported in the `dialogs` field of the
+  tool result (and in the Activity log).
+- **Iframe / shadow-DOM snapshots**: `snapshot` and `find` walk open shadow
+  roots and same-origin frames up to 3 levels deep, so web components and
+  embedded frames are reachable with the same refs.
+
+### Remote control modes
+
+- **Read-only mode**: `readonly` in `userData/remote-config.json` (or
+  `AI_BROWSER_REMOTE_READONLY=1` in the environment, which always wins) rejects
+  every remote call whose tier is not `read_only` with
+  `{error: {code: "read_only_mode"}}`.
+- **Enable toggle**: `enabled` in the same file switches the listener on and
+  off without restarting the app; the Settings → Remote control card exposes
+  both switches plus the current host/port.
+- **Token rotation**: Settings → Remote control → **Rotate token** writes a new
+  token to `userData/remote-token.json` (mode `0600`) and invalidates the old
+  one immediately. The token is never printed in logs or stored in this repo.
+- **Rate limit**: 120 remote requests per rolling 60 s window, then HTTP 429
+  `{error: "rate_limited"}`.
+- Endpoints: `GET /v1/page`, `POST /v1/navigate`, `POST /v1/script` and
+  `POST /v1/tool` (`{"tool": ..., "args": {...}}`, response envelope
+  `{ok, data?, error?: {code, message}, snapshotId, dialogs}`).
+
+### Session, tabs, shortcuts and themes
+
+- **Session restore**: tab URL list (http/https only, max 20) and the active
+  index are written to `userData/session.json` (mode `0600`), debounced 500 ms
+  after every tab change. On startup those tabs are reopened; set
+  `AI_BROWSER_NO_RESTORE=1` to always start from a single blank tab.
+- **Keyboard shortcuts** (main-process level, so they work while focus is
+  inside a page):
+  - `Ctrl/Cmd+T` — new blank tab
+  - `Ctrl/Cmd+W` — close active tab
+  - `Ctrl/Cmd+Shift+T` — reopen last closed tab (stack of 20 http/https URLs)
+  - `Ctrl/Cmd+L` — focus the URL bar
+  - `Ctrl/Cmd+R` or `F5` — reload active tab
+- **Tab strip**: favicons per tab (http/https/data only, fallback letter dot),
+  ellipsized titles with full-title tooltips, middle-click to close,
+  drag-and-drop reorder (`tab-move`), active pill highlight and an end `+`
+  button.
+- **Themes**: `midnight` (default), `aurora`, `daylight`, `solar` and `amoled`,
+  selected in Settings → Appearance, remembered in `localStorage` under
+  `ai-theme`. Everything is CSS custom properties, so switching is instant;
+  `prefers-reduced-motion` disables animations.
+- **Sidebar**: collapse with the toolbar toggle (`ai-sidebar-collapsed`) and
+  drag the resizer to 300–640 px (`ai-sidebar-width`); the main process clamps
+  the WebContentsView bounds via `layout-set`.
+
+### MCP server
+
+`mcp/ai-browser-mcp.py` is a dependency-free (Python 3, stdlib only) stdio MCP
+server that forwards each MCP tool to the app's `POST /v1/tool` endpoint. It
+exposes the 19 tools above and needs no packages installed.
+
+Configuration is via environment variables:
+
+| Variable | Meaning |
+|----------|---------|
+| `AI_BROWSER_REMOTE_URL` | Base URL of the app's remote API (default `http://127.0.0.1:8643`; use the browser host's address when it runs on another machine) |
+| `AI_BROWSER_REMOTE_TOKEN_FILE` | Path to the bearer token file (default `~/.ai-browser-token`); copy the token from the app's `userData/remote-token.json` (mode `0600`) |
+| `AI_BROWSER_REMOTE_TOKEN` | Token inline; overrides the token file |
+
+Example MCP client entry:
+
+```json
+{
+  "mcpServers": {
+    "ai-browser": {
+      "command": "python3",
+      "args": ["/path/to/ai-browser/mcp/ai-browser-mcp.py"],
+      "env": {
+        "AI_BROWSER_REMOTE_URL": "http://127.0.0.1:8643",
+        "AI_BROWSER_REMOTE_TOKEN_FILE": "/home/you/.ai-browser-token"
+      }
+    }
+  }
+}
+```
+
+### Tests
+
+The MCP server has a stdlib-only test suite (`tests/test_mcp.py`): it starts a
+mock remote API on an ephemeral port, writes a temporary token file, launches
+the server as a subprocess and drives `initialize`, `tools/list` and
+`tools/call` (tabs formatting, screenshot formatting, tool and HTTP errors,
+Bearer auth, clean shutdown).
+
+```bash
+python3 -m unittest discover -s tests -v
+# or
+npm run test:python
+```
+
+CI runs the same command in the `python-tests` job alongside the Node build
+matrix.
 
 ## Examples
 
