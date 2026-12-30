@@ -64,9 +64,9 @@ jobs:
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y xvfb
+        sudo apt-get install -y xvfb libnss3 libgbm1 libgtk-3-0 libasound2t64 libxss1 libxtst6
         set +e
-        timeout 20s xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm start
+        timeout 20s xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm start -- --no-sandbox
         code=$?
         set -e
         # timeout exits 124 when the app was still running after 20 s: that is a pass.
