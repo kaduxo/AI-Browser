@@ -63,10 +63,9 @@ A powerful Electron-based desktop browser with integrated AI assistance, Inspire
 Download the latest release for your platform:
 
 - **Windows**: [Download AI-Browser-Setup.exe](https://github.com/kaduxo/ai-browser/releases/latest)
-- **macOS**: [Download AI-Browser.zip](https://github.com/kaduxo/ai-browser/releases/latest)
+- **macOS**: build from source with `npm start` (no pre-built macOS binaries yet)
 - **Linux**:
   - **Debian/Ubuntu**: [Download .deb package](https://github.com/kaduxo/ai-browser/releases/latest)
-  - **Fedora/RHEL**: [Download .rpm package](https://github.com/kaduxo/ai-browser/releases/latest)
   - **Portable**: [Download .zip](https://github.com/kaduxo/ai-browser/releases/latest)
 
 ### Option 2: Build from Source

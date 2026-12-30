@@ -61,7 +61,9 @@
         {
           "name": "@electron-forge/maker-squirrel",
           "config": {
-            "name": "ai_browser"
+            "name": "ai_browser",
+            "authors": "AI Browser Contributors",
+            "description": "AI Browser - privacy-first AI browser with the Hermes agent"
           }
         },
         {
@@ -77,14 +79,6 @@
           "config": {
             "options": {
               "maintainer": "AI Browser Contributors",
-              "homepage": "https://github.com/kaduxo/ai-browser"
-            }
-          }
-        },
-        {
-          "name": "@electron-forge/maker-rpm",
-          "config": {
-            "options": {
               "homepage": "https://github.com/kaduxo/ai-browser"
             }
           }
