@@ -51,7 +51,11 @@ const pendingOperations = new Map<string, { approved: boolean; data: any }>();
  * Setup ad blocker
  */
 function setupAdBlocker() {
+  // Electron allows ONE onBeforeRequest listener per session, so the network
+  // ring buffer (slice 5) is fed from this callback instead of a second
+  // registration; onCompleted is registered in setupNetworkRecorder().
   session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+    recordPendingRequest(details);
     if (!adBlockerEnabled) {
       callback({});
       return;
@@ -196,6 +200,10 @@ interface TabState {
   view: WebContentsView;
   snapshotId: string | null;
   snapshotRefs: Set<string>;
+  // Slice 5: per-tab observation buffers + pending page dialogs.
+  consoleEntries: ConsoleEntry[];
+  networkEntries: NetworkEntry[];
+  dialogs: PageDialog[];
 }
 
 type TabSummary = { id: string; title: string; url: string; active: boolean };
@@ -204,6 +212,242 @@ type TabsPayload = { tabs: TabSummary[]; activeTabId: string | null };
 let tabs: TabState[] = [];
 let activeTabId: string | null = null;
 let tabSeq = 0;
+
+/**
+ * Page observation buffers (slice 5)
+ * Per-tab console ring buffer (last 200), network ring buffer (last 100) and
+ * pending JS dialogs. All of it is fed from main-process events, so nothing
+ * here depends on the page cooperating.
+ */
+
+type ConsoleEntry = { level: string; text: string; ts: number };
+type NetworkEntry = {
+  method: string;
+  url: string;
+  status: number;
+  resourceType: string;
+  ts: number;
+};
+type PageDialog = { type: string; message: string; ts: number };
+
+const CONSOLE_BUFFER_LIMIT = 200;
+const NETWORK_BUFFER_LIMIT = 100;
+const CONSOLE_TEXT_MAX = 2000;
+const PENDING_REQUEST_LIMIT = 400;
+const PENDING_DIALOG_LIMIT = 50;
+
+function findTabByWebContentsId(wcId: number): TabState | null {
+  for (const tab of tabs) {
+    try {
+      if (
+        tab.view.webContents.id === wcId &&
+        !tab.view.webContents.isDestroyed()
+      ) {
+        return tab;
+      }
+    } catch {
+      /* tab already destroyed */
+    }
+  }
+  return null;
+}
+
+function pushConsoleEntry(
+  tab: TabState,
+  level: string,
+  text: string
+): ConsoleEntry {
+  const entry: ConsoleEntry = {
+    level,
+    text: String(text == null ? "" : text).slice(0, CONSOLE_TEXT_MAX),
+    ts: Date.now(),
+  };
+  tab.consoleEntries.push(entry);
+  if (tab.consoleEntries.length > CONSOLE_BUFFER_LIMIT) {
+    tab.consoleEntries.splice(
+      0,
+      tab.consoleEntries.length - CONSOLE_BUFFER_LIMIT
+    );
+  }
+  return entry;
+}
+
+/**
+ * Normalize a console-message level: Electron 38 reports a name
+ * (info/warning/error/debug) in `event.details`, the legacy positional form
+ * reports 0..3 (0 verbose, 1 info, 2 warning, 3 error).
+ */
+function consoleLevelName(raw: unknown, legacy?: number): string {
+  if (typeof raw === "number" && Number.isFinite(raw)) legacy = raw;
+  const name = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (name === "dialog") return "dialog";
+  if (name === "warning" || name === "warn") return "warning";
+  if (name === "error") return "error";
+  if (name === "debug" || name === "verbose") return "debug";
+  if (name === "info" || name === "log") return "info";
+  if (typeof legacy === "number" && Number.isFinite(legacy)) {
+    if (legacy >= 3) return "error";
+    if (legacy === 2) return "warning";
+    if (legacy === 0) return "debug";
+    return "info";
+  }
+  return "info";
+}
+
+type WebRequestInfo = {
+  id?: string | number;
+  url?: string;
+  method?: string;
+  resourceType?: string;
+  webContentsId?: number;
+  statusCode?: number;
+};
+
+type PendingRequest = {
+  method: string;
+  url: string;
+  resourceType: string;
+  wcId: number;
+  ts: number;
+};
+
+const pendingRequests = new Map<string, PendingRequest>();
+
+function recordPendingRequest(details: WebRequestInfo): void {
+  try {
+    if (!details) return;
+    const wcId =
+      typeof details.webContentsId === "number" ? details.webContentsId : -1;
+    if (wcId < 0) return;
+    if (!findTabByWebContentsId(wcId)) return;
+    const requestId = String(details.id == null ? "" : details.id);
+    if (!requestId) return;
+    pendingRequests.set(requestId, {
+      method: String(details.method || "GET"),
+      url: String(details.url || ""),
+      resourceType: String(details.resourceType || ""),
+      wcId,
+      ts: Date.now(),
+    });
+    if (pendingRequests.size > PENDING_REQUEST_LIMIT) {
+      const oldest = pendingRequests.keys().next().value;
+      if (oldest !== undefined) pendingRequests.delete(oldest);
+    }
+  } catch {
+    /* best effort: never break the ad blocker */
+  }
+}
+
+function recordCompletedRequest(details: WebRequestInfo): void {
+  try {
+    if (!details) return;
+    const requestId = String(details.id == null ? "" : details.id);
+    const pending = requestId ? pendingRequests.get(requestId) : undefined;
+    if (!pending) return;
+    if (requestId) pendingRequests.delete(requestId);
+    const tab = findTabByWebContentsId(pending.wcId);
+    if (!tab) return;
+    const entry: NetworkEntry = {
+      method: pending.method,
+      url: pending.url,
+      status: typeof details.statusCode === "number" ? details.statusCode : 0,
+      resourceType: pending.resourceType,
+      ts: pending.ts,
+    };
+    tab.networkEntries.push(entry);
+    if (tab.networkEntries.length > NETWORK_BUFFER_LIMIT) {
+      tab.networkEntries.splice(
+        0,
+        tab.networkEntries.length - NETWORK_BUFFER_LIMIT
+      );
+    }
+  } catch {
+    /* best effort */
+  }
+}
+
+/**
+ * Register the webRequest.onCompleted half of the network ring buffer. The
+ * onBeforeRequest half lives in setupAdBlocker (Electron allows one listener
+ * per event per session).
+ */
+function setupNetworkRecorder(): void {
+  session.defaultSession.webRequest.onCompleted((details) => {
+    recordCompletedRequest(details);
+  });
+}
+
+/**
+ * Page dialog neutralizer (slice 5): alert auto-dismisses, confirm accepts
+ * (true) and prompt accepts with "". Each call is recorded on the page and
+ * pulled back into the tab's console buffer + pending dialog list.
+ */
+const PAGE_DIALOG_GUARD_JS = String.raw`(function(){
+  if (window.__hermesDialogGuard) return false;
+  window.__hermesDialogGuard = true;
+  var push = function (type, message) {
+    try {
+      if (!Array.isArray(window.__hermesDialogs)) window.__hermesDialogs = [];
+      window.__hermesDialogs.push({ type: type, message: String(message == null ? '' : message) });
+    } catch (err) {}
+  };
+  try { window.alert = function (message) { push('alert', message); return undefined; }; } catch (err) {}
+  try { window.confirm = function (message) { push('confirm', message); return true; }; } catch (err) {}
+  try { window.prompt = function (message) { push('prompt', message); return ''; }; } catch (err) {}
+  return true;
+})()`;
+
+const PAGE_DIALOG_DRAIN_JS = String.raw`(function(){
+  var out = [];
+  try {
+    if (Array.isArray(window.__hermesDialogs)) out = window.__hermesDialogs;
+    window.__hermesDialogs = [];
+  } catch (err) {}
+  return out;
+})()`;
+
+function injectDialogHandler(tab: TabState): void {
+  try {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    void wc.executeJavaScript(PAGE_DIALOG_GUARD_JS).catch(() => {});
+  } catch {
+    /* page not ready yet */
+  }
+}
+
+/** Pull dialogs the page recorded into the console buffer + pending list. */
+async function drainPageDialogs(tab: TabState): Promise<void> {
+  const url = currentPageUrl(tab);
+  if (!url || url === "about:blank") return;
+  let raw: unknown = null;
+  try {
+    raw = await execInPage(PAGE_DIALOG_DRAIN_JS, 3000, tab);
+  } catch {
+    raw = null;
+  }
+  if (!Array.isArray(raw)) return;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { type?: unknown; message?: unknown };
+    const type = typeof record.type === "string" ? record.type : "dialog";
+    const message =
+      typeof record.message === "string"
+        ? record.message.slice(0, 500)
+        : String(record.message == null ? "" : record.message).slice(0, 500);
+    tab.dialogs.push({ type, message, ts: Date.now() });
+    pushConsoleEntry(tab, "dialog", "[" + type + "] " + message);
+  }
+  if (tab.dialogs.length > PENDING_DIALOG_LIMIT) {
+    tab.dialogs.splice(0, tab.dialogs.length - PENDING_DIALOG_LIMIT);
+  }
+}
+
+function takePendingDialogs(tab: TabState): PageDialog[] {
+  const pending = tab.dialogs.slice();
+  tab.dialogs.length = 0;
+  return pending;
+}
 
 function getTab(id: string | null | undefined): TabState | null {
   const wanted = typeof id === "string" ? id.trim() : "";
@@ -334,6 +578,7 @@ function setupTabHandlers(tab: TabState): void {
 
   webContents.on("did-navigate-in-page", (event, url) => {
     emitTabsUpdated();
+    injectDialogHandler(tab);
     if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-navigated", {
       url,
@@ -364,6 +609,45 @@ function setupTabHandlers(tab: TabState): void {
     }
     return { action: "deny" };
   });
+
+  // Slice 5: console ring buffer. Electron 38 reports `event.details`; the
+  // older positional args (level, message, line, sourceId) stay as fallback.
+  webContents.on("console-message", (...args: any[]) => {
+    try {
+      const event = args[0];
+      const level = args[1];
+      const message = args[2];
+      const details = event && event.details ? event.details : null;
+      if (details) {
+        pushConsoleEntry(
+          tab,
+          consoleLevelName(details.level),
+          String(details.message == null ? "" : details.message)
+        );
+      } else {
+        pushConsoleEntry(
+          tab,
+          consoleLevelName(
+            undefined,
+            typeof level === "number" ? level : undefined
+          ),
+          String(message == null ? "" : message)
+        );
+      }
+    } catch {
+      /* a log line must never break page loading */
+    }
+  });
+
+  // Slice 5: beforeunload prompts are suppressed (the unload is allowed).
+  webContents.on("will-prevent-unload", (event) => {
+    event.preventDefault();
+  });
+
+  // Slice 5: neutralize alert/confirm/prompt as soon as the DOM exists.
+  webContents.on("dom-ready", () => {
+    injectDialogHandler(tab);
+  });
 }
 
 /**
@@ -387,6 +671,9 @@ function createTab(url?: string): TabState {
     view,
     snapshotId: null,
     snapshotRefs: new Set<string>(),
+    consoleEntries: [],
+    networkEntries: [],
+    dialogs: [],
   };
 
   const previous = getActiveTab();
@@ -888,8 +1175,20 @@ ipcMain.handle("execute-script", async (event, script: string) =>
  */
 
 type ActionError = { code: string; message: string };
-type ActionOk = { ok: true; tool: string; url?: string; title?: string; data?: any };
-type ActionErr = { ok: false; tool: string; error: ActionError };
+type ActionOk = {
+  ok: true;
+  tool: string;
+  url?: string;
+  title?: string;
+  data?: any;
+  dialogs?: PageDialog[];
+};
+type ActionErr = {
+  ok: false;
+  tool: string;
+  error: ActionError;
+  dialogs?: PageDialog[];
+};
 type PageAction = ActionOk | ActionErr;
 
 type SnapshotRef = {
@@ -957,6 +1256,27 @@ type PageAccess = PageAccessOk | PageAccessErr;
 // TabState.snapshotRefs). The counter stays global so ids are unique.
 let snapshotCounter = 0;
 
+// Slice 5: ref cap per snapshot, screenshot clip margin/size limit.
+const MAX_SNAPSHOT_REFS = 200;
+const SCREENSHOT_MARGIN_PX = 16;
+const SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024;
+
+function shotsDir(): string {
+  return path.join(app.getPath("userData"), "shots");
+}
+
+/** Next free `eN` number for refs assigned outside a full snapshot. */
+function nextRefNumber(tab: TabState): number {
+  let max = 0;
+  for (const entry of tab.snapshotRefs) {
+    const match = /^e(\d+)$/.exec(entry);
+    if (!match) continue;
+    const value = Number(match[1]);
+    if (Number.isFinite(value) && value > max) max = value;
+  }
+  return max + 1;
+}
+
 const KEY_CODES: Record<string, string> = {
   enter: "Enter",
   return: "Enter",
@@ -984,8 +1304,88 @@ var __hSelector = 'a[href], button, input, select, textarea, [role="button"], [r
 function __hNorm(value) {
   return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
 }
+/*
+ * Slice 5: DFS over the document, open shadow roots (el.shadowRoot) and
+ * same-origin frames (iframe.contentDocument), nested at most 3 deep and
+ * bounded by an element budget. Cross-origin access throws and is swallowed.
+ * The visitor (el, depth) returns true to stop the walk.
+ */
+function __hDeepElements(visit) {
+  var budget = 6000;
+  function walkRoot(root, depth) {
+    if (!root || depth > 3 || budget <= 0) return false;
+    var stack = [];
+    var first = null;
+    try { first = root.documentElement || null; } catch (err) { first = null; }
+    if (first) {
+      stack.push(first);
+    } else {
+      try {
+        var tops = root.children || [];
+        for (var t = tops.length - 1; t >= 0; t--) stack.push(tops[t]);
+      } catch (err) {}
+    }
+    while (stack.length > 0) {
+      if (budget <= 0) return false;
+      var el = stack.pop();
+      budget -= 1;
+      var stop = false;
+      try { stop = visit(el, depth) === true; } catch (err) { stop = false; }
+      if (stop) return true;
+      var shadow = null;
+      try { shadow = el.shadowRoot || null; } catch (err) { shadow = null; }
+      if (shadow && depth < 3) {
+        if (walkRoot(shadow, depth + 1)) return true;
+      }
+      var tag = '';
+      try { tag = String(el.tagName || '').toLowerCase(); } catch (err) { tag = ''; }
+      if ((tag === 'iframe' || tag === 'frame') && depth < 3) {
+        var frameDoc = null;
+        try { frameDoc = el.contentDocument || null; } catch (err) { frameDoc = null; }
+        if (frameDoc) {
+          if (walkRoot(frameDoc, depth + 1)) return true;
+        }
+      }
+      var kids = null;
+      try { kids = el.children || null; } catch (err) { kids = null; }
+      if (kids && kids.length) {
+        for (var k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+      }
+    }
+    return false;
+  }
+  walkRoot(document, 0);
+}
+function __hMatches(el, selector) {
+  try { return !!(el && el.matches && el.matches(selector)); } catch (err) { return false; }
+}
+function __sRole(el, tag) {
+  var explicit = String(el.getAttribute('role') || '').toLowerCase();
+  if (explicit === 'button' || explicit === 'link' || explicit === 'checkbox' || explicit === 'radio' || explicit === 'tab') return explicit;
+  if (tag === 'a') return 'link';
+  if (tag === 'button' || tag === 'summary') return 'button';
+  if (tag === 'select') return 'combobox';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'input') {
+    var inputType = String(el.getAttribute('type') || 'text').toLowerCase();
+    if (inputType === 'checkbox') return 'checkbox';
+    if (inputType === 'radio') return 'radio';
+    if (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image') return 'button';
+    return 'textbox';
+  }
+  var editable = false;
+  try { editable = el.isContentEditable === true || String(el.getAttribute('contenteditable') || '').toLowerCase() === 'true'; } catch (err) { editable = false; }
+  if (editable) return 'textbox';
+  if (el.hasAttribute && el.hasAttribute('onclick')) return 'button';
+  return 'generic';
+}
 function __hInteractive() {
-  return Array.prototype.slice.call(document.querySelectorAll(__hSelector));
+  var out = [];
+  __hDeepElements(function (el) {
+    if (__hMatches(el, __hSelector)) out.push(el);
+    return false;
+  });
+  return out;
 }
 function __hVisible(el) {
   if (!el) return false;
@@ -1019,16 +1419,69 @@ function __hName(el) {
   try { value = el.value == null ? '' : String(el.value); } catch (err) { value = ''; }
   return __hNorm(value).slice(0, 80);
 }
+/*
+ * Box in top-document coordinates: nested frames add their frame offsets so
+ * snapshot boxes and screenshot clips line up with the visible viewport.
+ */
+function __hAbsRect(el) {
+  var rect = null;
+  try { rect = el.getBoundingClientRect(); } catch (err) { rect = null; }
+  if (!rect) return { x: 0, y: 0, w: 0, h: 0 };
+  var x = rect.left;
+  var y = rect.top;
+  var win = null;
+  try { win = el.ownerDocument ? el.ownerDocument.defaultView : null; } catch (err) { win = null; }
+  var depth = 0;
+  while (win && win !== window && depth < 4) {
+    var frame = null;
+    try { frame = win.frameElement || null; } catch (err) { frame = null; }
+    if (!frame) break;
+    var frameRect = null;
+    try { frameRect = frame.getBoundingClientRect(); } catch (err) { frameRect = null; }
+    if (!frameRect) break;
+    x += frameRect.left + (frame.clientLeft || 0);
+    y += frameRect.top + (frame.clientTop || 0);
+    try { win = frame.ownerDocument ? frame.ownerDocument.defaultView : null; } catch (err) { win = null; }
+    depth += 1;
+  }
+  return { x: x, y: y, w: rect.width, h: rect.height };
+}
+function __hClearRefs() {
+  __hDeepElements(function (el) {
+    try {
+      if (el.hasAttribute && el.hasAttribute('data-hermes-ref')) el.removeAttribute('data-hermes-ref');
+    } catch (err) {}
+    return false;
+  });
+}
 function __hRefEl(ref) {
   if (!ref) return null;
   var safe = String(ref).replace(/[^A-Za-z0-9_-]/g, '');
   if (!safe) return null;
-  return document.querySelector('[data-hermes-ref="' + safe + '"]');
+  var found = null;
+  __hDeepElements(function (el) {
+    if (found) return true;
+    var attr = null;
+    try { attr = el.getAttribute ? el.getAttribute('data-hermes-ref') : null; } catch (err) { attr = null; }
+    if (attr === safe) { found = el; return true; }
+    return false;
+  });
+  return found;
+}
+function __hQueryFirst(selector) {
+  if (!selector) return null;
+  var out = null;
+  __hDeepElements(function (el) {
+    if (out) return true;
+    if (__hMatches(el, selector)) { out = el; return true; }
+    return false;
+  });
+  return out;
 }
 function __hResolve(args) {
   if (args && args.ref) return __hRefEl(args.ref);
   if (args && args.selector) {
-    try { return document.querySelector(args.selector); } catch (err) { return null; }
+    try { return __hQueryFirst(args.selector); } catch (err) { return null; }
   }
   if (args && args.text) {
     var needle = String(args.text).toLowerCase();
@@ -1074,24 +1527,22 @@ function __sRole(el, tag) {
   if (el.hasAttribute && el.hasAttribute('onclick')) return 'button';
   return 'generic';
 }
-var staleRefs = document.querySelectorAll('[data-hermes-ref]');
-for (var s = 0; s < staleRefs.length; s++) staleRefs[s].removeAttribute('data-hermes-ref');
-var candidates = document.querySelectorAll(__hSelector);
+__hClearRefs();
 var refs = [];
-for (var i = 0; i < candidates.length; i++) {
-  if (refs.length >= MAX_ELEMENTS) break;
-  var el = candidates[i];
-  if (!__hVisible(el)) continue;
+__hDeepElements(function (el) {
+  if (refs.length >= MAX_ELEMENTS) return true;
+  if (!__hMatches(el, __hSelector)) return false;
+  if (!__hVisible(el)) return false;
   var tag = String(el.tagName || '').toLowerCase();
   var ref = 'e' + (refs.length + 1);
-  el.setAttribute('data-hermes-ref', ref);
-  var rect = el.getBoundingClientRect();
+  try { el.setAttribute('data-hermes-ref', ref); } catch (err) {}
+  var rect = __hAbsRect(el);
   var entry = {
     ref: ref,
     role: __sRole(el, tag),
     name: __hName(el),
     tag: tag,
-    box: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) }
+    box: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) }
   };
   if (tag === 'a') {
     var href = String(el.getAttribute('href') || '');
@@ -1110,7 +1561,8 @@ for (var i = 0; i < candidates.length; i++) {
     if (contentVal) entry.value = contentVal.slice(0, 200);
   }
   refs.push(entry);
-}
+  return false;
+});
 var fullText = '';
 if (document.body) {
   try { fullText = __hNorm(document.body.innerText || document.body.textContent || ''); } catch (err) { fullText = ''; }
@@ -1168,9 +1620,11 @@ if (editable) {
   var existing = '';
   try { existing = el.value == null ? '' : String(el.value); } catch (err) { existing = ''; }
   value = clear ? text : existing + text;
+  var ownerWindow = window;
+  try { ownerWindow = el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window; } catch (err) { ownerWindow = window; }
   var proto = null;
-  if (tag === 'textarea' && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
-  else if (tag === 'input' && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
+  if (tag === 'textarea' && ownerWindow.HTMLTextAreaElement) proto = ownerWindow.HTMLTextAreaElement.prototype;
+  else if (tag === 'input' && ownerWindow.HTMLInputElement) proto = ownerWindow.HTMLInputElement.prototype;
   var applied = false;
   if (proto) {
     var descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -1297,7 +1751,9 @@ if (!target) {
   };
 }
 try {
-  var descriptor = window.HTMLSelectElement ? Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value') : null;
+  var ownerWindow = window;
+  try { ownerWindow = el.ownerDocument && el.ownerDocument.defaultView ? el.ownerDocument.defaultView : window; } catch (err) { ownerWindow = window; }
+  var descriptor = ownerWindow.HTMLSelectElement ? Object.getOwnPropertyDescriptor(ownerWindow.HTMLSelectElement.prototype, 'value') : null;
   if (descriptor && typeof descriptor.set === 'function') descriptor.set.call(el, target.value);
   else el.value = target.value;
 } catch (err) { try { el.value = target.value; } catch (err2) {} }
@@ -1335,6 +1791,89 @@ return {
   name: __hName(el),
   ref: el.getAttribute('data-hermes-ref') || ''
 };
+`;
+
+const SCREENSHOT_RECT_JS = String.raw`
+var el = __hRefEl(__a.ref);
+if (!el) return { found: false };
+var rect = __hAbsRect(el);
+return {
+  found: true,
+  rect: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+  viewport: { w: window.innerWidth || 0, h: window.innerHeight || 0 }
+};
+`;
+
+const FIND_SELECTOR_JS = String.raw`
+var selector = __a.selector == null ? '' : String(__a.selector);
+var limit = __a.limit;
+if (typeof limit !== 'number' || !isFinite(limit)) limit = 10;
+limit = Math.max(1, Math.min(20, Math.floor(limit)));
+var startRef = __a.startRef;
+if (typeof startRef !== 'number' || !isFinite(startRef) || startRef < 1) startRef = 1;
+var matches = [];
+if (selector) {
+  __hDeepElements(function (el) {
+    if (matches.length >= limit) return true;
+    if (!__hMatches(el, selector)) return false;
+    var tag = String(el.tagName || '').toLowerCase();
+    var ref = 'e' + (Math.floor(startRef) + matches.length);
+    try { el.setAttribute('data-hermes-ref', ref); } catch (err) {}
+    var text = '';
+    try { text = __hNorm(el.innerText || el.textContent || ''); } catch (err) { text = ''; }
+    var rect = __hAbsRect(el);
+    matches.push({
+      ref: ref,
+      tag: tag,
+      role: __sRole(el, tag),
+      name: __hName(el),
+      text: text.slice(0, 160),
+      visible: __hVisible(el),
+      box: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h) }
+    });
+    return false;
+  });
+}
+return { matches: matches };
+`;
+
+const FIND_TEXT_JS = String.raw`
+var needle = __a.text == null ? '' : String(__a.text).toLowerCase();
+var limit = __a.limit;
+if (typeof limit !== 'number' || !isFinite(limit)) limit = 20;
+limit = Math.max(1, Math.min(20, Math.floor(limit)));
+var matches = [];
+if (needle) {
+  __hDeepElements(function (el) {
+    if (matches.length >= limit) return true;
+    if (!__hVisible(el)) return false;
+    var tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'html' || tag === 'body' || tag === 'head') return false;
+    var text = '';
+    try { text = __hNorm(el.innerText || el.textContent || ''); } catch (err) { text = ''; }
+    if (!text) return false;
+    var idx = text.toLowerCase().indexOf(needle);
+    if (idx === -1) return false;
+    var childMatch = false;
+    try {
+      var kids = el.children || [];
+      for (var k = 0; k < kids.length; k++) {
+        var kidText = '';
+        try { kidText = __hNorm(kids[k].innerText || kids[k].textContent || ''); } catch (err) { kidText = ''; }
+        if (kidText && kidText.toLowerCase().indexOf(needle) !== -1) { childMatch = true; break; }
+      }
+    } catch (err) { childMatch = false; }
+    if (childMatch) return false;
+    var start = Math.max(0, idx - 60);
+    var context = text.slice(start, start + 160);
+    if (start > 0) context = '...' + context;
+    var ref = '';
+    try { ref = el.getAttribute('data-hermes-ref') || ''; } catch (err) { ref = ''; }
+    matches.push({ ref: ref, text: context.slice(0, 160), tag: tag });
+    return false;
+  });
+}
+return { matches: matches };
 `;
 
 const WAIT_PROBE_JS = String.raw`
@@ -1605,6 +2144,10 @@ const READ_ONLY_TOOLS: string[] = [
   "scroll",
   "hover",
   "highlight",
+  "screenshot",
+  "find",
+  "console",
+  "network",
 ];
 
 const STATE_CHANGING_TOOLS: string[] = [
@@ -1619,7 +2162,7 @@ const STATE_CHANGING_TOOLS: string[] = [
   "select_option",
 ];
 
-const SENSITIVE_TOOLS: string[] = ["script"];
+const SENSITIVE_TOOLS: string[] = ["script", "upload_file"];
 
 function toolTier(
   tool: string,
@@ -1641,7 +2184,7 @@ type AuditDecision =
   | "auto"
   | "allowed"
   | "denied"
-  | "allowlisted"
+  | "rule"
   | "approval_timeout";
 
 type PageActionOptions = { auto?: boolean };
@@ -1663,11 +2206,101 @@ const AUDIT_TAIL_LINES = 100;
 const ARGS_PREVIEW_DIALOG_CHARS = 600;
 const ARGS_PREVIEW_AUDIT_CHARS = 400;
 
-// (tool, host) pairs the user allowed for this session via the dialog checkbox.
-const sessionAllowlist = new Set<string>();
+// Slice 5: persistent per-site rules, JSON `{"<tool>|<host>": true}` in
+// userData/permission-rules.json (0600). The old session-only allowlist is gone.
+const permissionRules = new Map<string, true>();
+let permissionRulesLoaded = false;
 
-function allowlistKey(tool: string, host: string): string {
-  return `${tool}::${host.toLowerCase()}`;
+function permissionRulesFile(): string {
+  return path.join(app.getPath("userData"), "permission-rules.json");
+}
+
+function ruleKey(tool: string, host: string): string {
+  return `${tool}|${host.toLowerCase()}`;
+}
+
+function loadPermissionRules(): void {
+  permissionRulesLoaded = true;
+  permissionRules.clear();
+  try {
+    const raw = fs.readFileSync(permissionRulesFile(), "utf8");
+    const parsed: any = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    for (const rule of Object.keys(parsed)) {
+      if (parsed[rule] === true) permissionRules.set(rule, true);
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error(
+        "[Permissions] Failed to load permission rules:",
+        error?.message || error
+      );
+    }
+  }
+}
+
+function ensurePermissionRulesLoaded(): void {
+  if (!permissionRulesLoaded) loadPermissionRules();
+}
+
+function savePermissionRules(): void {
+  const file = permissionRulesFile();
+  const out: Record<string, boolean> = {};
+  for (const rule of permissionRules.keys()) out[rule] = true;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(out, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+  } catch (error: any) {
+    console.error(
+      "[Permissions] Failed to save permission rules:",
+      error?.message || error
+    );
+  }
+}
+
+function addPermissionRule(tool: string, host: string): void {
+  if (!tool || !host) return;
+  ensurePermissionRulesLoaded();
+  permissionRules.set(ruleKey(tool, host), true);
+  savePermissionRules();
+}
+
+function hasPermissionRule(tool: string, host: string): boolean {
+  if (!tool || !host) return false;
+  ensurePermissionRulesLoaded();
+  return permissionRules.has(ruleKey(tool, host));
+}
+
+function revokePermissionRule(rule: string): boolean {
+  if (!rule) return false;
+  ensurePermissionRulesLoaded();
+  if (!permissionRules.has(rule)) return false;
+  permissionRules.delete(rule);
+  savePermissionRules();
+  return true;
+}
+
+function listPermissionRules(): { key: string; tool: string; host: string }[] {
+  ensurePermissionRulesLoaded();
+  const rules: { key: string; tool: string; host: string }[] = [];
+  for (const rule of permissionRules.keys()) {
+    const sep = rule.indexOf("|");
+    rules.push({
+      key: rule,
+      tool: sep === -1 ? rule : rule.slice(0, sep),
+      host: sep === -1 ? "" : rule.slice(sep + 1),
+    });
+  }
+  rules.sort((a, b) => a.key.localeCompare(b.key));
+  return rules;
 }
 
 function hostFromUrl(rawUrl: string): string {
@@ -1737,12 +2370,12 @@ function rotateAuditLogIfNeeded(file: string): void {
   }
 }
 
-function appendAuditEntry(entry: AuditEntry): void {
+function appendAuditRecord(record: Record<string, unknown>): void {
   const file = auditLogFile();
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     rotateAuditLogIfNeeded(file);
-    fs.appendFileSync(file, JSON.stringify(entry) + "\n", {
+    fs.appendFileSync(file, JSON.stringify(record) + "\n", {
       encoding: "utf8",
       mode: 0o600,
     });
@@ -1754,6 +2387,10 @@ function appendAuditEntry(entry: AuditEntry): void {
   } catch (error: any) {
     console.error("[Audit] Failed to write audit log:", error?.message || error);
   }
+}
+
+function appendAuditEntry(entry: AuditEntry): void {
+  appendAuditRecord(entry as unknown as Record<string, unknown>);
 }
 
 /**
@@ -1839,6 +2476,13 @@ function describeAction(tool: string, args: Record<string, unknown>): string {
       const value = getStringArg(args, "value").trim();
       return value ? `select "${value}" in a dropdown` : "select a dropdown option";
     }
+    case "upload_file": {
+      const file = getStringArg(args, "path").trim();
+      const targetRef = getStringArg(args, "ref").trim();
+      return file
+        ? `upload ${path.basename(file)} to ${targetRef || "the page"}`
+        : "upload a file to the page";
+    }
     case "tabs": {
       const op = getStringArg(args, "op").trim().toLowerCase() || "list";
       return op === "list"
@@ -1883,7 +2527,7 @@ async function requestActionApproval(
     cancelId: 0,
   };
   if (host) {
-    options.checkboxLabel = `Allow ${tool} on ${host} for this session`;
+    options.checkboxLabel = `Always allow ${tool} on ${host}`;
     options.checkboxChecked = false;
   }
 
@@ -1905,7 +2549,7 @@ async function requestActionApproval(
   }
   if (reply.response === 1) {
     if (reply.checkboxChecked && host) {
-      sessionAllowlist.add(allowlistKey(tool, host));
+      addPermissionRule(tool, host);
     }
     return { allowed: true, decision: "allowed" };
   }
@@ -1928,16 +2572,16 @@ async function authorizePageAction(
     return { allowed: true, decision: "auto" };
   }
   if (tier === "sensitive") {
-    // `script` always confirms, inside confirmAndRunScript's own dialog
-    // (never double-prompt, never allowlisted, never auto).
+    // `script` (confirmAndRunScript) and `upload_file` (upload dialog) always
+    // confirm in their own tool case: never auto, never a rule.
     return { allowed: true, decision: "allowed" };
   }
-  // STATE_CHANGING: auto toggle, then session allowlist, then native dialog.
+  // STATE_CHANGING: auto toggle, then a persistent rule, then native dialog.
   if (options.auto === true) {
     return { allowed: true, decision: "auto" };
   }
-  if (host && sessionAllowlist.has(allowlistKey(tool, host))) {
-    return { allowed: true, decision: "allowlisted" };
+  if (host && hasPermissionRule(tool, host)) {
+    return { allowed: true, decision: "rule" };
   }
   const approval = await requestActionApproval(tool, args, pageUrl, host);
   if (approval.allowed) {
@@ -1957,12 +2601,233 @@ async function authorizePageAction(
   };
 }
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Finds the element carrying `data-hermes-ref="<ref>"` the same way the page
+ * helpers do (document, open shadow roots, same-origin frames, depth <= 3).
+ * Runs through the debugger protocol so it yields an objectId.
+ */
+const UPLOAD_FIND_REF_JS = String.raw`(function(){
+  var ref = __REF__;
+  var found = null;
+  var budget = 6000;
+  function walkRoot(root, depth) {
+    if (!root || depth > 3 || budget <= 0 || found) return;
+    var stack = [];
+    var first = null;
+    try { first = root.documentElement || null; } catch (err) { first = null; }
+    if (first) {
+      stack.push(first);
+    } else {
+      try {
+        var tops = root.children || [];
+        for (var t = tops.length - 1; t >= 0; t--) stack.push(tops[t]);
+      } catch (err) {}
+    }
+    while (stack.length > 0 && budget > 0 && !found) {
+      budget -= 1;
+      var el = stack.pop();
+      try {
+        if (el.getAttribute && el.getAttribute('data-hermes-ref') === ref) { found = el; return; }
+      } catch (err) {}
+      var shadow = null;
+      try { shadow = el.shadowRoot || null; } catch (err) { shadow = null; }
+      if (shadow && depth < 3) { walkRoot(shadow, depth + 1); if (found) return; }
+      var tag = '';
+      try { tag = String(el.tagName || '').toLowerCase(); } catch (err) { tag = ''; }
+      if ((tag === 'iframe' || tag === 'frame') && depth < 3) {
+        var frameDoc = null;
+        try { frameDoc = el.contentDocument || null; } catch (err) { frameDoc = null; }
+        if (frameDoc) { walkRoot(frameDoc, depth + 1); if (found) return; }
+      }
+      var kids = null;
+      try { kids = el.children || null; } catch (err) { kids = null; }
+      if (kids && kids.length) {
+        for (var k = kids.length - 1; k >= 0; k--) stack.push(kids[k]);
+      }
+    }
+  }
+  walkRoot(document, 0);
+  return found;
+})()`;
+
+/** upload_file always asks: no auto, no rules, no allowlist. */
+async function requestUploadApproval(
+  filePath: string,
+  sizeBytes: number,
+  targetUrl: string,
+  targetHost: string
+): Promise<{ allowed: boolean; decision: AuditDecision }> {
+  const base = path.basename(filePath);
+  const options: Electron.MessageBoxOptions = {
+    type: "warning",
+    title: "Permission — upload_file",
+    message: `The AI wants to upload ${base} to this page`,
+    detail: `File: ${base} (${sizeBytes} bytes)\nPath: ${filePath}\nTarget host: ${
+      targetHost || "(unknown)"
+    }\nCurrent page: ${targetUrl || "(none)"}`,
+    buttons: ["Deny", "Allow"],
+    defaultId: 0,
+    cancelId: 0,
+  };
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const dialogPromise: Promise<ApprovalReply> = (parent
+    ? dialog.showMessageBox(parent, options)
+    : dialog.showMessageBox(options)
+  ).then((result) => ({
+    response: result.response,
+    checkboxChecked: false,
+  }));
+  const reply = await withTimeout(dialogPromise, APPROVAL_TIMEOUT_MS);
+  if (!reply) {
+    console.warn(
+      `[Permission] upload_file approval timed out after ${APPROVAL_TIMEOUT_MS} ms`
+    );
+    return { allowed: false, decision: "approval_timeout" };
+  }
+  if (reply.response === 1) return { allowed: true, decision: "allowed" };
+  return { allowed: false, decision: "denied" };
+}
+
+type UploadOutcome = { ok: true } | { ok: false; error: ActionError };
+
+/**
+ * Set the files of the file input identified by `ref` through the debugger
+ * protocol (Runtime.evaluate -> objectId -> DOM.setFileInputFiles), detaching
+ * in `finally`.
+ */
+async function setFileInputFiles(
+  wc: BrowserWebContents,
+  ref: string,
+  filePath: string
+): Promise<UploadOutcome> {
+  let attached = false;
+  try {
+    try {
+      wc.debugger.attach("1.3");
+      attached = true;
+    } catch (error: any) {
+      const message = String(error?.message || error);
+      if (message.indexOf("Already attached") === -1) {
+        return {
+          ok: false,
+          error: {
+            code: "internal",
+            message: `Debugger attach failed: ${message}`,
+          },
+        };
+      }
+    }
+
+    const safeRef = ref.replace(/[^A-Za-z0-9_-]/g, "");
+    const expression = UPLOAD_FIND_REF_JS.replace(
+      "__REF__",
+      JSON.stringify(safeRef)
+    );
+    const found: any = await wc.debugger.sendCommand("Runtime.evaluate", {
+      expression,
+      returnByValue: false,
+    });
+    const objectId =
+      found && found.result && typeof found.result.objectId === "string"
+        ? found.result.objectId
+        : "";
+    if (!objectId) {
+      return {
+        ok: false,
+        error: {
+          code: "not_file_input",
+          message: `Ref ${ref} is no longer on the page — take a new snapshot`,
+        },
+      };
+    }
+
+    const check: any = await wc.debugger.sendCommand("Runtime.callFunctionOn", {
+      objectId,
+      functionDeclaration:
+        "function(){ var tag = String(this.tagName || '').toLowerCase(); var type = String(this.type || '').toLowerCase(); return tag === 'input' && type === 'file'; }",
+      returnByValue: true,
+    });
+    const isFileInput = !!(check && check.result && check.result.value === true);
+    if (!isFileInput) {
+      return {
+        ok: false,
+        error: {
+          code: "not_file_input",
+          message: `Ref ${ref} is not a file input`,
+        },
+      };
+    }
+
+    try {
+      await wc.debugger.sendCommand("DOM.enable");
+    } catch {
+      /* not required on every protocol version */
+    }
+    await wc.debugger.sendCommand("DOM.setFileInputFiles", {
+      objectId,
+      files: [filePath],
+    });
+    return { ok: true };
+  } catch (error: any) {
+    return {
+      ok: false,
+      error: {
+        code: "internal",
+        message: error?.message || "Failed to set the file input",
+      },
+    };
+  } finally {
+    if (attached) {
+      try {
+        wc.debugger.detach();
+      } catch {
+        /* already detached */
+      }
+    }
+  }
+}
+
+/**
+ * Slice 5: rules are keyed by the host the tool is about. navigate and search
+ * use the target URL's host (fallback: current page host); every other tool
+ * keeps the current page host.
+ */
+function permissionHostFor(
+  tool: string,
+  args: Record<string, unknown>,
+  pageHost: string
+): string {
+  if (tool === "navigate") {
+    const url = getStringArg(args, "url").trim();
+    if (url) {
+      const direct = hostFromUrl(url);
+      if (direct) return direct;
+      const normalized = hostFromUrl(normalizeTargetUrl(url));
+      if (normalized) return normalized;
+    }
+    return pageHost;
+  }
+  if (tool === "search") {
+    const query = getStringArg(args, "query").trim();
+    if (query) {
+      const target = hostFromUrl(
+        `https://duckduckgo.com/?q=${encodeURIComponent(query)}`
+      );
+      if (target) return target;
+    }
+    return pageHost;
+  }
+  return pageHost;
+}
+
 /**
  * Single entry point for page tools: used by IPC `page-action` and the remote
  * `POST /v1/tool` endpoint. Every decision passes through authorizePageAction
  * and is written to the audit log.
  */
-async function runPageAction(
+async function runPageActionCore(
   tool: string,
   args?: Record<string, unknown>,
   opts?: RunPageActionOptions
@@ -1993,7 +2858,7 @@ async function runPageAction(
     const tab = resolvedTab.tab;
 
     const pageUrl = currentPageUrl(tab);
-    const host = hostFromUrl(pageUrl);
+    const host = permissionHostFor(name, a, hostFromUrl(pageUrl));
     const outcome = await authorizePageAction(
       name,
       tier,
@@ -2560,6 +3425,375 @@ async function runPageAction(
         };
       }
 
+      case "screenshot": {
+        const access = pageAccess(tab);
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        if (ref) {
+          const err = refError(tab, ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        let clip: { x: number; y: number; width: number; height: number } | null =
+          null;
+        if (ref) {
+          let probe: any = null;
+          try {
+            probe = await execInPage(
+              buildPageCall(SCREENSHOT_RECT_JS, { ref }),
+              5000,
+              tab
+            );
+          } catch {
+            probe = null;
+          }
+          const rect = probe && probe.found && probe.rect ? probe.rect : null;
+          if (!rect) {
+            return actionError(
+              name,
+              "element_not_found",
+              `Ref ${ref} is no longer on the page — take a new snapshot`
+            );
+          }
+          const viewport = probe && probe.viewport ? probe.viewport : null;
+          const viewW =
+            viewport && typeof viewport.w === "number" && viewport.w > 0
+              ? viewport.w
+              : Number.MAX_SAFE_INTEGER;
+          const viewH =
+            viewport && typeof viewport.h === "number" && viewport.h > 0
+              ? viewport.h
+              : Number.MAX_SAFE_INTEGER;
+          const x1 = Math.max(
+            0,
+            Math.floor(Number(rect.x) || 0) - SCREENSHOT_MARGIN_PX
+          );
+          const y1 = Math.max(
+            0,
+            Math.floor(Number(rect.y) || 0) - SCREENSHOT_MARGIN_PX
+          );
+          const x2 = Math.min(
+            viewW,
+            Math.ceil((Number(rect.x) || 0) + (Number(rect.w) || 0)) +
+              SCREENSHOT_MARGIN_PX
+          );
+          const y2 = Math.min(
+            viewH,
+            Math.ceil((Number(rect.y) || 0) + (Number(rect.h) || 0)) +
+              SCREENSHOT_MARGIN_PX
+          );
+          if (x2 - x1 < 1 || y2 - y1 < 1) {
+            return actionError(
+              name,
+              "invalid_args",
+              "Element is outside the visible viewport"
+            );
+          }
+          clip = { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+        }
+        let image: Electron.NativeImage;
+        try {
+          image = clip ? await wc.capturePage(clip) : await wc.capturePage();
+        } catch (error: any) {
+          return actionError(
+            name,
+            "internal",
+            error?.message || "Screenshot capture failed"
+          );
+        }
+        if (!image || image.isEmpty()) {
+          return actionError(name, "internal", "Screenshot capture failed");
+        }
+        const png = image.toPNG();
+        if (png.length > SCREENSHOT_MAX_BYTES) {
+          return actionError(
+            name,
+            "screenshot_too_large",
+            "Screenshot exceeds 8 MB"
+          );
+        }
+        let savedPath = "";
+        try {
+          const dir = shotsDir();
+          await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+          try {
+            await fs.promises.chmod(dir, 0o700);
+          } catch {
+            /* best effort */
+          }
+          savedPath = path.join(dir, `shot-${Date.now()}.png`);
+          await fs.promises.writeFile(savedPath, png, { mode: 0o600 });
+          try {
+            await fs.promises.chmod(savedPath, 0o600);
+          } catch {
+            /* best effort */
+          }
+        } catch (error: any) {
+          return actionError(
+            name,
+            "internal",
+            error?.message || "Failed to save screenshot"
+          );
+        }
+        const size = image.getSize();
+        return {
+          ok: true,
+          tool: name,
+          url: access.url,
+          title: access.title,
+          data: {
+            path: savedPath,
+            bytes: png.length,
+            width: size.width,
+            height: size.height,
+            tabId: tab.id,
+            ...(ref ? { ref } : {}),
+          },
+        };
+      }
+
+      case "find": {
+        const access = pageAccess(tab);
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const text = getStringArg(a, "text");
+        const selector = getStringArg(a, "selector").trim();
+        if (!text.trim() && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "text or selector is required"
+          );
+        }
+        const rawLimit = getNumberArg(a, "limit", selector ? 10 : 20);
+        const limit = Math.min(Math.max(Math.floor(rawLimit), 1), 20);
+        if (selector) {
+          const startRef = nextRefNumber(tab);
+          if (startRef > MAX_SNAPSHOT_REFS) {
+            return actionError(
+              name,
+              "ref_cap",
+              `Snapshot ref cap (${MAX_SNAPSHOT_REFS}) reached — take a new snapshot`
+            );
+          }
+          const cappedLimit = Math.min(limit, MAX_SNAPSHOT_REFS - (startRef - 1));
+          const res = (await execInPage(
+            buildPageCall(FIND_SELECTOR_JS, {
+              selector,
+              limit: cappedLimit,
+              startRef,
+            }),
+            15000,
+            tab
+          )) as { matches?: any[] } | null;
+          if (!tab.snapshotId) {
+            snapshotCounter += 1;
+            tab.snapshotId = `s${snapshotCounter}`;
+          }
+          const matches: any[] = [];
+          const rawMatches =
+            res && Array.isArray(res.matches) ? res.matches : [];
+          for (const entry of rawMatches) {
+            if (!entry || typeof entry !== "object") continue;
+            const ref = typeof entry.ref === "string" ? entry.ref : "";
+            if (ref) tab.snapshotRefs.add(ref);
+            matches.push({
+              ref,
+              tag: typeof entry.tag === "string" ? entry.tag : "",
+              role: typeof entry.role === "string" ? entry.role : "",
+              name: typeof entry.name === "string" ? entry.name : "",
+              text: typeof entry.text === "string" ? entry.text : "",
+              visible: entry.visible === true,
+              box: entry.box,
+            });
+          }
+          return {
+            ok: true,
+            tool: name,
+            url: access.url,
+            title: access.title,
+            data: { matches, snapshotId: tab.snapshotId, tabId: tab.id },
+          };
+        }
+        const res = (await execInPage(
+          buildPageCall(FIND_TEXT_JS, { text: text.trim(), limit }),
+          15000,
+          tab
+        )) as { matches?: any[] } | null;
+        const matches: any[] = [];
+        const rawMatches =
+          res && Array.isArray(res.matches) ? res.matches : [];
+        for (const entry of rawMatches) {
+          if (!entry || typeof entry !== "object") continue;
+          const item: Record<string, unknown> = {
+            tag: typeof entry.tag === "string" ? entry.tag : "",
+            text: typeof entry.text === "string" ? entry.text : "",
+          };
+          if (typeof entry.ref === "string" && entry.ref) item.ref = entry.ref;
+          matches.push(item);
+        }
+        return {
+          ok: true,
+          tool: name,
+          url: access.url,
+          title: access.title,
+          data: { matches, snapshotId: tab.snapshotId || "", tabId: tab.id },
+        };
+      }
+
+      case "console": {
+        const clear = getBoolArg(a, "clear", false);
+        const rawLimit = getNumberArg(a, "limit", 50);
+        const limit = Math.min(
+          Math.max(Math.floor(rawLimit), 1),
+          CONSOLE_BUFFER_LIMIT
+        );
+        // Pull any dialog the page recorded so dialogs show up here too.
+        await drainPageDialogs(tab);
+        // `clear: true` returns what was in the buffer, then empties it.
+        const entries = tab.consoleEntries.slice(-limit);
+        if (clear) tab.consoleEntries.length = 0;
+        let url = "";
+        let title = "";
+        try {
+          url = tab.view.webContents.getURL() || "";
+          title = tab.view.webContents.getTitle() || "";
+        } catch {
+          url = "";
+          title = "";
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { entries, tabId: tab.id },
+        };
+      }
+
+      case "network": {
+        const rawLimit = getNumberArg(a, "limit", 50);
+        const limit = Math.min(
+          Math.max(Math.floor(rawLimit), 1),
+          NETWORK_BUFFER_LIMIT
+        );
+        const filter = getStringArg(a, "filter").trim().toLowerCase();
+        let entries = tab.networkEntries;
+        if (filter) {
+          entries = entries.filter(
+            (entry) => entry.url.toLowerCase().indexOf(filter) !== -1
+          );
+        }
+        const newestFirst = entries.slice(-limit).reverse();
+        let url = "";
+        let title = "";
+        try {
+          url = tab.view.webContents.getURL() || "";
+          title = tab.view.webContents.getTitle() || "";
+        } catch {
+          url = "";
+          title = "";
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { entries: newestFirst, tabId: tab.id },
+        };
+      }
+
+      case "upload_file": {
+        const access = pageAccess(tab);
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const ref = getStringArg(a, "ref").trim();
+        const filePath = getStringArg(a, "path").trim();
+        const snapErr = checkSnapshotArg(tab, a);
+        if (snapErr) return actionError(name, snapErr.code, snapErr.message);
+        if (!ref) {
+          return actionError(name, "invalid_args", "ref is required");
+        }
+        if (!filePath) {
+          return actionError(name, "invalid_args", "path is required");
+        }
+        const refErr = refError(tab, ref);
+        if (refErr) return actionError(name, refErr.code, refErr.message);
+        if (!path.isAbsolute(filePath)) {
+          return actionError(
+            name,
+            "invalid_args",
+            "path must be an absolute file path"
+          );
+        }
+        let stats: fs.Stats | null = null;
+        try {
+          stats = await fs.promises.stat(filePath);
+        } catch {
+          stats = null;
+        }
+        if (!stats) {
+          return actionError(name, "file_not_found", `No such file: ${filePath}`);
+        }
+        if (!stats.isFile()) {
+          return actionError(
+            name,
+            "invalid_args",
+            "path is not a regular file"
+          );
+        }
+        if (stats.size > MAX_UPLOAD_BYTES) {
+          return actionError(name, "file_too_large", "File exceeds 10 MB");
+        }
+        // Sensitive: its own dialog, never auto and never a stored rule.
+        const approval = await requestUploadApproval(
+          filePath,
+          stats.size,
+          access.url,
+          host
+        );
+        if (!approval.allowed) {
+          recordAudit(name, a, source, approval.decision, pageUrl, host);
+          if (approval.decision === "approval_timeout") {
+            return actionError(name, "approval_timeout", "Approval timed out");
+          }
+          return actionError(name, "user_denied", "Denied by user");
+        }
+        recordAudit(name, a, source, approval.decision, pageUrl, host);
+        const upload = await setFileInputFiles(access.wc, ref, filePath);
+        if (!upload.ok) {
+          return actionError(name, upload.error.code, upload.error.message);
+        }
+        await sleep(150);
+        let url = access.url;
+        let title = access.title;
+        try {
+          url = access.wc.getURL() || url;
+          title = access.wc.getTitle() || title;
+        } catch {
+          /* keep previous values */
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: {
+            file: path.basename(filePath),
+            path: filePath,
+            bytes: stats.size,
+            host,
+            ref,
+            url,
+            title,
+          },
+        };
+      }
+
       case "script": {
         const script = getStringArg(a, "script");
         if (!script.trim()) {
@@ -2684,6 +3918,34 @@ async function runPageAction(
   return actionError(name, "internal", "Unhandled tool state");
 }
 
+/**
+ * Slice 5: page dialogs (alert/confirm/prompt) recorded during an action are
+ * drained into the tab's console buffer + pending list and handed to the
+ * caller in the result's `dialogs` field, then cleared.
+ */
+async function runPageAction(
+  tool: string,
+  args?: Record<string, unknown>,
+  opts?: RunPageActionOptions
+): Promise<PageAction> {
+  const result = await runPageActionCore(tool, args, opts);
+  try {
+    const a: Record<string, unknown> =
+      args && typeof args === "object" && !Array.isArray(args)
+        ? (args as Record<string, unknown>)
+        : {};
+    const resolved = resolveTargetTab(a);
+    if (resolved.ok) {
+      await drainPageDialogs(resolved.tab);
+      const pending = takePendingDialogs(resolved.tab);
+      if (pending.length > 0) result.dialogs = pending;
+    }
+  } catch {
+    /* dialog collection is best-effort */
+  }
+  return result;
+}
+
 ipcMain.handle(
   "page-snapshot",
   async (event, args?: { maxText?: number; tabId?: string }) => {
@@ -2700,6 +3962,15 @@ ipcMain.handle(
 );
 
 ipcMain.handle("page-audit-tail", async () => readAuditTail());
+
+// Slice 5: persistent per-site rules (Settings → Allowed actions).
+ipcMain.handle("permission-rules-list", async () => ({
+  rules: listPermissionRules(),
+}));
+
+ipcMain.handle("permission-rules-revoke", async (event, rule: string) => ({
+  ok: revokePermissionRule(typeof rule === "string" ? rule.trim() : ""),
+}));
 
 ipcMain.handle(
   "page-action",
@@ -3721,15 +4992,123 @@ const REMOTE_ACTION_OPTIONS: RunPageActionOptions = {
   source: "remote",
 };
 
+// Slice 5: runtime remote-control config, persisted at
+// userData/remote-config.json (0600). `enabled` controls the listener and
+// `readonly` gates every tool whose tier is not read_only. The
+// AI_BROWSER_REMOTE_READONLY env var forces read-only on top of the file.
+type RemoteConfig = { enabled: boolean; readonly: boolean };
+const remoteConfig: RemoteConfig = { enabled: true, readonly: false };
+let remoteServer: http.Server | null = null;
+
+const REMOTE_RATE_LIMIT = 120;
+const REMOTE_RATE_WINDOW_MS = 60_000;
+let remoteRateHits: number[] = [];
+
+const REMOTE_READONLY_ERROR: ActionError = {
+  code: "read_only_mode",
+  message: "Remote control is read-only",
+};
+
+function remoteConfigFile(): string {
+  return path.join(app.getPath("userData"), "remote-config.json");
+}
+
+function envRemoteReadonly(): boolean {
+  const raw = String(process.env.AI_BROWSER_REMOTE_READONLY || "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
+function remoteIsReadonly(): boolean {
+  return remoteConfig.readonly || envRemoteReadonly();
+}
+
+function loadRemoteConfig(): void {
+  try {
+    const parsed: any = JSON.parse(fs.readFileSync(remoteConfigFile(), "utf8"));
+    if (parsed && typeof parsed === "object") {
+      if (typeof parsed.enabled === "boolean") {
+        remoteConfig.enabled = parsed.enabled;
+      }
+      if (typeof parsed.readonly === "boolean") {
+        remoteConfig.readonly = parsed.readonly;
+      }
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error(
+        "[Remote] Failed to load remote config:",
+        error?.message || error
+      );
+    }
+  }
+}
+
+function saveRemoteConfig(): void {
+  const file = remoteConfigFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify(
+        { enabled: remoteConfig.enabled, readonly: remoteConfig.readonly },
+        null,
+        2
+      ),
+      { encoding: "utf8", mode: 0o600 }
+    );
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+  } catch (error: any) {
+    console.error(
+      "[Remote] Failed to save remote config:",
+      error?.message || error
+    );
+  }
+}
+
+function remoteControlStatus(): {
+  enabled: boolean;
+  readonly: boolean;
+  host: string;
+  port: number;
+} {
+  return {
+    enabled: remoteConfig.enabled,
+    readonly: remoteIsReadonly(),
+    host: REMOTE_CONTROL_HOST,
+    port: REMOTE_CONTROL_PORT,
+  };
+}
+
+/** Sliding-window rate limit: true when this request must get a 429. */
+function remoteRateLimited(now: number = Date.now()): boolean {
+  const cutoff = now - REMOTE_RATE_WINDOW_MS;
+  while (remoteRateHits.length > 0 && remoteRateHits[0] <= cutoff) {
+    remoteRateHits.shift();
+  }
+  if (remoteRateHits.length >= REMOTE_RATE_LIMIT) return true;
+  remoteRateHits.push(now);
+  return false;
+}
+
 function remoteTokenFile(): string {
   return path.join(app.getPath("userData"), "remote-token.json");
 }
 
+let remoteTokenCache: string | null = null;
+
 function getRemoteToken(): string {
+  if (remoteTokenCache) return remoteTokenCache;
   const file = remoteTokenFile();
   try {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
     if (parsed && typeof parsed.token === "string" && parsed.token.length >= 32) {
+      remoteTokenCache = parsed.token;
       return parsed.token;
     }
   } catch {}
@@ -3738,7 +5117,12 @@ function getRemoteToken(): string {
     encoding: "utf8",
     mode: 0o600,
   });
-  fs.chmodSync(file, 0o600);
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* best effort */
+  }
+  remoteTokenCache = token;
   return token;
 }
 
@@ -3766,21 +5150,59 @@ function readRequestBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+function stopRemoteControl(): void {
+  const server = remoteServer;
+  remoteServer = null;
+  if (!server) return;
+  try {
+    try {
+      const closable = server as http.Server & {
+        closeAllConnections?: () => void;
+      };
+      if (typeof closable.closeAllConnections === "function") {
+        closable.closeAllConnections();
+      }
+    } catch {
+      /* keep-alive sockets are best effort */
+    }
+    server.close(() => {
+      console.log("[Remote] listener stopped");
+    });
+  } catch (error: any) {
+    console.error("[Remote] stop failed:", error?.message || error);
+  }
+}
+
 function startRemoteControl(): void {
-  const token = getRemoteToken();
+  if (remoteServer) return;
+  if (!remoteConfig.enabled) {
+    console.log("[Remote] disabled by config — listener not started");
+    return;
+  }
   const server = http.createServer(async (req, res) => {
     const finish = (code: number, body: any) => {
       res.writeHead(code, { "Content-Type": "application/json" });
       res.end(JSON.stringify(body));
     };
 
+    const pathname = (req.url || "").split("?")[0];
+
+    // Slice 5: every /v1/* request passes the runtime gate first.
+    if (pathname.startsWith("/v1/")) {
+      if (!remoteConfig.enabled) {
+        return finish(403, { error: "disabled" });
+      }
+      if (remoteRateLimited()) {
+        return finish(429, { error: "rate_limited" });
+      }
+    }
+
     const auth = String(req.headers.authorization || "");
     const provided = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-    if (!tokenMatches(provided, token)) {
+    if (!tokenMatches(provided, getRemoteToken())) {
       return finish(401, { error: "unauthorized" });
     }
 
-    const pathname = (req.url || "").split("?")[0];
     try {
       if (req.method === "GET" && pathname === "/v1/page") {
         const result = await runPageAction("read_page", {}, REMOTE_ACTION_OPTIONS);
@@ -3792,6 +5214,9 @@ function startRemoteControl(): void {
       }
 
       if (req.method === "POST" && pathname === "/v1/navigate") {
+        if (remoteIsReadonly()) {
+          return finish(200, { ok: false, error: REMOTE_READONLY_ERROR });
+        }
         const raw = await readRequestBody(req);
         let parsed: any = {};
         try {
@@ -3825,6 +5250,9 @@ function startRemoteControl(): void {
       }
 
       if (req.method === "POST" && pathname === "/v1/script") {
+        if (remoteIsReadonly()) {
+          return finish(200, { ok: false, error: REMOTE_READONLY_ERROR });
+        }
         const raw = await readRequestBody(req);
         let parsed: any = {};
         try {
@@ -3876,6 +5304,17 @@ function startRemoteControl(): void {
           !Array.isArray(parsed.args)
             ? (parsed.args as Record<string, unknown>)
             : {};
+        // Read-only gate: read_only tools pass, everything else (including
+        // unknown tools and sensitive script/upload_file) is refused here
+        // without a dialog and without acting.
+        if (remoteIsReadonly() && toolTier(toolName, toolArgs) !== "read_only") {
+          return finish(200, {
+            ok: false,
+            error: REMOTE_READONLY_ERROR,
+            snapshotId: "",
+            dialogs: [],
+          });
+        }
         const result = await runPageAction(toolName, toolArgs, REMOTE_ACTION_OPTIONS);
         const wantedTabId =
           typeof toolArgs["tabId"] === "string" ? toolArgs["tabId"].trim() : "";
@@ -3889,7 +5328,7 @@ function startRemoteControl(): void {
         } = {
           ok: result.ok,
           snapshotId: (snapshotTab && snapshotTab.snapshotId) || "",
-          dialogs: [],
+          dialogs: Array.isArray(result.dialogs) ? result.dialogs : [],
         };
         if (result.ok) envelope.data = result.data;
         else envelope.error = result.error;
@@ -3906,12 +5345,74 @@ function startRemoteControl(): void {
   server.on("error", (error: any) => {
     console.error("[Remote] listener error:", error?.message || error);
   });
+  server.on("close", () => {
+    if (remoteServer === server) remoteServer = null;
+  });
+  remoteServer = server;
   server.listen(REMOTE_CONTROL_PORT, REMOTE_CONTROL_HOST, () => {
     console.log(
       `[Remote] listening on http://${REMOTE_CONTROL_HOST}:${REMOTE_CONTROL_PORT}`
     );
   });
 }
+
+/** Rotate the remote token: new 32-byte hex, written 0600, cached in memory. */
+function rotateRemoteToken(): string {
+  const newValue = crypto.randomBytes(32).toString("hex");
+  const file = remoteTokenFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ token: newValue }), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+  } catch (error: any) {
+    console.error(
+      "[Remote] Failed to write token file:",
+      error?.message || error
+    );
+  }
+  remoteTokenCache = newValue;
+  return newValue;
+}
+
+ipcMain.handle("remote-control-status", async () => remoteControlStatus());
+
+ipcMain.handle("remote-control-config-set", async (event, args: any) => {
+  const patch = args && typeof args === "object" ? (args as any) : {};
+  if (typeof patch.enabled === "boolean") remoteConfig.enabled = patch.enabled;
+  if (typeof patch.readonly === "boolean") {
+    remoteConfig.readonly = patch.readonly;
+  }
+  saveRemoteConfig();
+  if (!remoteConfig.enabled) {
+    stopRemoteControl();
+  } else if (!remoteServer) {
+    startRemoteControl();
+  }
+  return remoteControlStatus();
+});
+
+ipcMain.handle("remote-control-rotate-token", async () => {
+  const newValue = rotateRemoteToken();
+  // Audit the rotation only: the token value is never written to the log.
+  appendAuditRecord({
+    ts: new Date().toISOString(),
+    source: "renderer",
+    tool: "remote-control",
+    argsPreview: "",
+    pageUrl: "",
+    host: "",
+    decision: "token_rotated",
+    event: "token_rotated",
+  });
+  return { token: newValue };
+});
 
 /**
  * App lifecycle
@@ -3931,7 +5432,10 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    loadRemoteConfig();
+    loadPermissionRules();
     setupAdBlocker();
+    setupNetworkRecorder();
     createWindow();
     startRemoteControl();
   });

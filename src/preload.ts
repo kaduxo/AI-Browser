@@ -30,9 +30,23 @@ export type SnapshotResult =
 
 export type PageActionError = { code: string; message: string };
 
+export type PageDialogEntry = { type: string; message: string; ts: number };
+
 export type PageActionResult =
-  | { ok: true; tool: string; url?: string; title?: string; data?: any }
-  | { ok: false; tool: string; error: PageActionError };
+  | {
+      ok: true;
+      tool: string;
+      url?: string;
+      title?: string;
+      data?: any;
+      dialogs?: PageDialogEntry[];
+    }
+  | {
+      ok: false;
+      tool: string;
+      error: PageActionError;
+      dialogs?: PageDialogEntry[];
+    };
 
 export type NavigateResult = { ok: boolean; url: string; title: string };
 
@@ -217,6 +231,35 @@ const conversationsAPI = {
     ipcRenderer.invoke("conversations-delete", id),
 };
 
+// Permission rules API (slice 5: persistent per-site "Always allow" rules)
+export type PermissionRule = { key: string; tool: string; host: string };
+
+const permissionsAPI = {
+  list: (): Promise<{ rules: PermissionRule[] }> =>
+    ipcRenderer.invoke("permission-rules-list"),
+  revoke: (key: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("permission-rules-revoke", key),
+};
+
+// Remote control API (slice 5: runtime config + token rotation)
+export type RemoteControlStatus = {
+  enabled: boolean;
+  readonly: boolean;
+  host: string;
+  port: number;
+};
+
+export type RemoteControlConfig = { enabled?: boolean; readonly?: boolean };
+
+const remoteAPI = {
+  status: (): Promise<RemoteControlStatus> =>
+    ipcRenderer.invoke("remote-control-status"),
+  setConfig: (config: RemoteControlConfig): Promise<RemoteControlStatus> =>
+    ipcRenderer.invoke("remote-control-config-set", config),
+  rotateToken: (): Promise<{ token: string }> =>
+    ipcRenderer.invoke("remote-control-rotate-token"),
+};
+
 // Expose APIs to renderer
 contextBridge.exposeInMainWorld("electronAPI", {
   navigation: navigationAPI,
@@ -229,6 +272,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   adBlocker: adBlockerAPI,
   hermes: hermesAPI,
   conversations: conversationsAPI,
+  permissions: permissionsAPI,
+  remote: remoteAPI,
 });
 
 // Type definitions for TypeScript
@@ -243,6 +288,8 @@ export interface ElectronAPI {
   adBlocker: typeof adBlockerAPI;
   hermes: typeof hermesAPI;
   conversations: typeof conversationsAPI;
+  permissions: typeof permissionsAPI;
+  remote: typeof remoteAPI;
 }
 
 declare global {

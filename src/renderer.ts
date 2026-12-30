@@ -120,6 +120,39 @@ interface ConversationsAPI {
   remove: (id: string) => Promise<{ ok: boolean }>;
 }
 
+// Slice 5 remote control bridge (preload exposes remote {status, setConfig,
+// rotateToken}; resolved through unknown so this file compiles while preload
+// lags behind).
+interface RemoteControlStatus {
+  enabled: boolean;
+  readonly: boolean;
+  host?: string;
+  port?: number;
+}
+
+interface RemoteControlConfig {
+  enabled?: boolean;
+  readonly?: boolean;
+}
+
+interface RemoteControlAPI {
+  status: () => Promise<RemoteControlStatus>;
+  setConfig: (config: RemoteControlConfig) => Promise<RemoteControlStatus>;
+  rotateToken: () => Promise<{ token: string }>;
+}
+
+// Slice 5 persistent per-site permission rules bridge.
+interface PermissionRule {
+  key: string;
+  tool: string;
+  host: string;
+}
+
+interface PermissionsAPI {
+  list: () => Promise<{ rules: PermissionRule[] }>;
+  revoke: (key: string) => Promise<{ ok: boolean }>;
+}
+
 // Approval outcomes reported by the main process (it owns all dialogs now).
 const APPROVAL_ERROR_LABELS: Record<string, string> = {
   user_denied: "denied by user",
@@ -177,9 +210,15 @@ Local tools (tool + args):
 - wait_for {"text"?, "textGone"?, "selector"?, "urlContains"?, "timeoutMs"?}
 - highlight {"ref"|"selector"}
 - select_option {"ref"|"selector", "value": "..."}
+- find {"text"?, "selector"?, "limit"?} (search visible text or a CSS selector; selector matches get refs)
+- screenshot {"ref"?} (saves a PNG to disk; the result returns its path)
+- console {"clear"?, "limit"?} (recent page console messages)
+- network {"filter"?, "limit"?} (recent page network requests)
+- upload_file {"ref", "path"} (absolute path to a local file; always asks the user)
 - script {"script": "..."}
 - tabs {"op": "list"|"new"|"select"|"close", "tabId"?: "t1", "url"?: "..."} (list/new/select/close browser tabs; each tab has its own snapshot refs)
-Every page tool (navigate, search, read_page, snapshot, click, type, press_key, scroll, wait_for, highlight, select_option, script) also accepts an optional "tabId" argument; when omitted it targets the active tab.
+Every page tool (navigate, search, read_page, snapshot, click, type, press_key, scroll, wait_for, highlight, select_option, find, screenshot, console, network, upload_file, script) also accepts an optional "tabId" argument; when omitted it targets the active tab.
+Page JS dialogs (alert/confirm/prompt) are auto-handled: alerts are dismissed, confirms accepted, prompts accepted with an empty string; each is reported in the "dialogs" field of the next action result.
 Each action needs the user's approval unless auto-approve is on. After the actions run you get their JSON results plus the current page URL and title, then you choose the next step or give the final answer. Do not use [ACTION:...] tokens.`;
 }
 
@@ -222,6 +261,7 @@ class AIBrowser {
     this.setupHermesStreaming();
     this.setupConversationUI();
     this.setupActivityUI();
+    this.setupRemoteControlUI();
     this.toggleAutoApproveVisibility(); // Set initial visibility
     this.addSystemMessage("AI Browser initialized. Ready to assist!");
   }
@@ -848,6 +888,14 @@ class AIBrowser {
           }, 50);
         }
       }
+
+      // Slice 5: refresh remote status when Settings opens; never leave a
+      // rotated token sitting in the DOM once the user leaves Settings.
+      if (tabName === "settings") {
+        void this.refreshRemoteStatus();
+      } else {
+        this.clearRemoteToken();
+      }
     }
   }
 
@@ -1033,6 +1081,26 @@ class AIBrowser {
       | { conversations?: ConversationsAPI }
       | undefined;
     return api && api.conversations ? api.conversations : null;
+  }
+
+  /**
+   * Resolve the remote-control bridge (slice 5, preload may lag behind).
+   */
+  private remoteApi(): RemoteControlAPI | null {
+    const api = window.electronAPI as unknown as
+      | { remote?: RemoteControlAPI }
+      | undefined;
+    return api && api.remote ? api.remote : null;
+  }
+
+  /**
+   * Resolve the permission-rules bridge (slice 5, preload may lag behind).
+   */
+  private permissionsApi(): PermissionsAPI | null {
+    const api = window.electronAPI as unknown as
+      | { permissions?: PermissionsAPI }
+      | undefined;
+    return api && api.permissions ? api.permissions : null;
   }
 
   /**
@@ -1389,6 +1457,7 @@ class AIBrowser {
       .getElementById("activity-refresh-btn")
       ?.addEventListener("click", () => {
         void this.refreshActivityLog();
+        void this.refreshActivityRules();
       });
 
     document
@@ -1407,6 +1476,7 @@ class AIBrowser {
     if (!panel) return;
     panel.style.display = "flex";
     void this.refreshActivityLog();
+    void this.refreshActivityRules();
   }
 
   private closeActivityPanel() {
@@ -1454,6 +1524,332 @@ class AIBrowser {
       }`;
       container.appendChild(row);
     }
+  }
+
+  /**
+   * Slice 5: list persistent always-allow rules in the Activity panel.
+   */
+  private async refreshActivityRules(): Promise<void> {
+    const container = document.getElementById("activity-rules");
+    if (!container) return;
+    container.textContent = "";
+
+    const api = this.permissionsApi();
+    if (!api || typeof api.list !== "function") {
+      const empty = document.createElement("div");
+      empty.className = "activity-rule-empty";
+      empty.textContent = "Allowed actions are unavailable.";
+      container.appendChild(empty);
+      return;
+    }
+
+    try {
+      const result = await api.list();
+      const rules =
+        result && Array.isArray(result.rules) ? result.rules : [];
+      this.renderActivityRules(rules);
+    } catch (error: any) {
+      console.error("[Activity] permissions.list failed:", error);
+      const empty = document.createElement("div");
+      empty.className = "activity-rule-empty";
+      empty.textContent = `Could not load allowed actions: ${
+        error?.message || "unknown error"
+      }`;
+      container.appendChild(empty);
+    }
+  }
+
+  /**
+   * Render one row per rule (tool + host) with a Revoke button.
+   */
+  private renderActivityRules(rules: PermissionRule[]) {
+    const container = document.getElementById("activity-rules");
+    if (!container) return;
+    container.textContent = "";
+
+    const valid = rules.filter(
+      (rule) => rule && typeof rule.key === "string" && rule.key
+    );
+    if (valid.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "activity-rule-empty";
+      empty.textContent = "No always-allow rules yet.";
+      container.appendChild(empty);
+      return;
+    }
+
+    for (const rule of valid) {
+      const row = document.createElement("div");
+      row.className = "activity-rule";
+
+      const tool =
+        typeof rule.tool === "string" && rule.tool ? rule.tool : rule.key;
+      const host = typeof rule.host === "string" ? rule.host : "";
+      const labelText = host ? `${tool} on ${host}` : tool;
+
+      const label = document.createElement("span");
+      label.textContent = labelText;
+      row.appendChild(label);
+
+      const revokeBtn = document.createElement("button");
+      revokeBtn.type = "button";
+      revokeBtn.className = "activity-rule-revoke";
+      revokeBtn.textContent = "Revoke";
+      revokeBtn.title = `Revoke ${labelText}`;
+      revokeBtn.addEventListener("click", () => {
+        void this.revokePermissionRule(rule.key);
+      });
+      row.appendChild(revokeBtn);
+
+      container.appendChild(row);
+    }
+  }
+
+  /**
+   * Revoke one persistent rule, then reload the list.
+   */
+  private async revokePermissionRule(key: string): Promise<void> {
+    const api = this.permissionsApi();
+    if (!api || typeof api.revoke !== "function") return;
+    try {
+      const result = await api.revoke(key);
+      if (result && result.ok === false) {
+        this.addSystemMessage("Could not revoke that allowed action");
+      } else {
+        this.addSystemMessage("Allowed action revoked");
+      }
+    } catch (error: any) {
+      console.error("[Activity] permissions.revoke failed:", error);
+      this.addSystemMessage(
+        `Could not revoke allowed action: ${error?.message || "unknown error"}`
+      );
+    }
+    await this.refreshActivityRules();
+  }
+
+  /**
+   * Slice 5: wire the Settings "Remote control" card.
+   */
+  private setupRemoteControlUI() {
+    document.getElementById("rc-enabled-btn")?.addEventListener("click", () => {
+      void this.toggleRemoteControl("enabled");
+    });
+    document
+      .getElementById("rc-readonly-btn")
+      ?.addEventListener("click", () => {
+        void this.toggleRemoteControl("readonly");
+      });
+    document.getElementById("rc-rotate-btn")?.addEventListener("click", () => {
+      void this.rotateRemoteToken();
+    });
+    document
+      .getElementById("rc-token-copy")
+      ?.addEventListener("click", () => {
+        void this.copyRemoteToken();
+      });
+    this.clearRemoteToken();
+    void this.refreshRemoteStatus();
+  }
+
+  /**
+   * Refresh the remote-control status line and button labels from main.
+   */
+  private async refreshRemoteStatus(): Promise<void> {
+    const statusEl = document.getElementById("rc-status");
+    const api = this.remoteApi();
+    if (!api || typeof api.status !== "function") {
+      if (statusEl) statusEl.textContent = "Remote control is unavailable.";
+      return;
+    }
+    try {
+      const status = await api.status();
+      this.renderRemoteStatus(status);
+    } catch (error: any) {
+      console.error("[Remote] status failed:", error);
+      if (statusEl) {
+        statusEl.textContent = `Remote control unavailable: ${
+          error?.message || "unknown error"
+        }`;
+      }
+    }
+  }
+
+  /**
+   * Paint the status line (enabled/read-only + address) and button labels.
+   */
+  private renderRemoteStatus(status: RemoteControlStatus | null) {
+    const statusEl = document.getElementById("rc-status");
+    const enabledBtn = document.getElementById(
+      "rc-enabled-btn"
+    ) as HTMLButtonElement | null;
+    const readonlyBtn = document.getElementById(
+      "rc-readonly-btn"
+    ) as HTMLButtonElement | null;
+
+    if (!status || typeof status !== "object") {
+      if (statusEl) statusEl.textContent = "Remote control is unavailable.";
+      return;
+    }
+
+    const host =
+      typeof status.host === "string" && status.host
+        ? status.host
+        : "127.0.0.1";
+    const port =
+      typeof status.port === "number" && status.port > 0 ? status.port : 0;
+    const address = port ? `${host}:${port}` : host;
+    const enabled = status.enabled === true;
+    const readonly = status.readonly === true;
+
+    if (statusEl) {
+      statusEl.textContent = `Remote control: ${
+        enabled ? "enabled" : "disabled"
+      } · ${address} · ${readonly ? "read-only" : "read-write"}`;
+    }
+    if (enabledBtn) {
+      enabledBtn.textContent = enabled
+        ? "Disable remote control"
+        : "Enable remote control";
+    }
+    if (readonlyBtn) {
+      readonlyBtn.textContent = readonly ? "Read-only: ON" : "Read-only: off";
+    }
+  }
+
+  /**
+   * Toggle the listener (enabled) or the read-only gate at runtime.
+   */
+  private async toggleRemoteControl(
+    field: "enabled" | "readonly"
+  ): Promise<void> {
+    const statusEl = document.getElementById("rc-status");
+    const api = this.remoteApi();
+    if (!api || typeof api.setConfig !== "function") {
+      if (statusEl) statusEl.textContent = "Remote control is unavailable.";
+      return;
+    }
+    try {
+      const current = await api.status();
+      const config: RemoteControlConfig = {};
+      if (field === "enabled") {
+        config.enabled = !(current && current.enabled === true);
+      } else {
+        config.readonly = !(current && current.readonly === true);
+      }
+      const updated = await api.setConfig(config);
+      if (
+        updated &&
+        typeof updated === "object" &&
+        typeof updated.enabled === "boolean"
+      ) {
+        this.renderRemoteStatus(updated);
+      } else {
+        await this.refreshRemoteStatus();
+      }
+    } catch (error: any) {
+      console.error("[Remote] setConfig failed:", error);
+      if (statusEl) {
+        statusEl.textContent = `Remote control error: ${
+          error?.message || "unknown error"
+        }`;
+      }
+    }
+  }
+
+  /**
+   * Rotate the remote token; the new value is shown once in #rc-token-input.
+   */
+  private async rotateRemoteToken(): Promise<void> {
+    const statusEl = document.getElementById("rc-status");
+    const api = this.remoteApi();
+    if (!api || typeof api.rotateToken !== "function") {
+      if (statusEl) statusEl.textContent = "Remote control is unavailable.";
+      return;
+    }
+    try {
+      const result = await api.rotateToken();
+      const token =
+        result && typeof result.token === "string" ? result.token : "";
+      if (!token) {
+        this.addSystemMessage("Token rotation returned no token");
+        return;
+      }
+      this.showRemoteToken(token);
+      this.addSystemMessage(
+        "Remote token rotated — copy it now; it will not be shown again."
+      );
+    } catch (error: any) {
+      console.error("[Remote] rotateToken failed:", error);
+      if (statusEl) {
+        statusEl.textContent = `Could not rotate token: ${
+          error?.message || "unknown error"
+        }`;
+      }
+    }
+  }
+
+  private showRemoteToken(token: string) {
+    const row = document.getElementById("rc-token-row");
+    const input = document.getElementById(
+      "rc-token-input"
+    ) as HTMLInputElement | null;
+    if (input) input.value = token;
+    if (row) row.style.display = "block";
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }
+
+  /**
+   * Drop the displayed token (leaving Settings or before a fresh rotation).
+   */
+  private clearRemoteToken() {
+    const row = document.getElementById("rc-token-row");
+    const input = document.getElementById(
+      "rc-token-input"
+    ) as HTMLInputElement | null;
+    if (input) input.value = "";
+    if (row) row.style.display = "none";
+  }
+
+  private async copyRemoteToken(): Promise<void> {
+    const input = document.getElementById(
+      "rc-token-input"
+    ) as HTMLInputElement | null;
+    const token = input?.value || "";
+    if (!token) return;
+
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(token);
+        copied = true;
+      }
+    } catch (error) {
+      console.error("[Remote] clipboard write failed:", error);
+    }
+    if (!copied && input) {
+      try {
+        input.focus();
+        input.select();
+        copied = document.execCommand("copy");
+      } catch (error) {
+        console.error("[Remote] clipboard fallback failed:", error);
+      }
+    }
+
+    const copyBtn = document.getElementById("rc-token-copy");
+    if (copyBtn) copyBtn.textContent = copied ? "Copied" : "Copy failed";
+    this.addSystemMessage(
+      copied
+        ? "Token copied to clipboard"
+        : "Could not copy token — select it and copy manually"
+    );
+    setTimeout(() => {
+      const btn = document.getElementById("rc-token-copy");
+      if (btn) btn.textContent = "Copy";
+    }, 2000);
   }
 
   /**
@@ -1524,8 +1920,11 @@ Put one action object per block, or put a JSON array of action objects in one bl
 - click {"ref"|"selector"|"text"}, type {"ref"|"selector","text","clear"?,"submit"?}, press_key {"key"}
 - scroll {"direction"?,"ref"?,"selector"?,"amount"?}, wait_for {"text"?,"textGone"?,"selector"?,"urlContains"?,"timeoutMs"?}
 - highlight {"ref"|"selector"}, select_option {"ref"|"selector","value"}, script {"script"}
+- find {"text"?,"selector"?,"limit"?} (text search or CSS matches; selector matches get refs), screenshot {"ref"?} (saves a PNG; result returns its path)
+- console {"clear"?,"limit"?} (recent page console messages), network {"filter"?,"limit"?} (recent page network requests)
+- upload_file {"ref","path"} (absolute path to a local file; always asks the user)
 - tabs {"op": "list"|"new"|"select"|"close", "tabId"?: "t1", "url"?: "..."} (list/new/select/close browser tabs)
-Every page tool accepts an optional "tabId" (defaults to the active tab); refs (e1, e2, ...) are per tab and come from a snapshot call on that tab. Each action needs the user's approval unless auto-approve is on. After your actions run you receive the JSON results plus the current page URL and title, then you give the next step or the final answer.`;
+Every page tool accepts an optional "tabId" (defaults to the active tab); refs (e1, e2, ...) are per tab and come from a snapshot call on that tab. Page JS dialogs (alert/confirm/prompt) are auto-handled and reported in the "dialogs" field of the next action result. Each action needs the user's approval unless auto-approve is on. After your actions run you receive the JSON results plus the current page URL and title, then you give the next step or the final answer.`;
     }
 
     return prompt;
@@ -1894,6 +2293,27 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       case "type":
       case "select_option":
         detail = String(data.value ?? "").slice(0, 60);
+        break;
+      case "screenshot":
+        detail = String(data.path || "");
+        break;
+      case "find": {
+        const matches = Array.isArray(data.matches) ? data.matches : [];
+        detail = `${matches.length} match${matches.length === 1 ? "" : "es"}`;
+        break;
+      }
+      case "console": {
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        detail = `${entries.length} entr${entries.length === 1 ? "y" : "ies"}`;
+        break;
+      }
+      case "network": {
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        detail = `${entries.length} request${entries.length === 1 ? "" : "s"}`;
+        break;
+      }
+      case "upload_file":
+        detail = String(data.path || data.name || data.ref || "uploaded");
         break;
       case "wait_for":
         detail =

@@ -765,6 +765,99 @@
         font-style: italic;
       }
 
+      /* Slice 5: Settings "Remote control" card */
+      #remote-control-card {
+        margin-top: 20px;
+        padding-top: 16px;
+        border-top: 1px solid #e5e7eb;
+      }
+
+      #rc-status {
+        font-size: 12px;
+        color: #6b7280;
+        margin-bottom: 8px;
+        word-break: break-word;
+      }
+
+      .rc-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+
+      .rc-actions .btn {
+        padding: 6px 10px;
+        font-size: 12px;
+      }
+
+      #rc-token-row {
+        display: none;
+        margin-top: 8px;
+      }
+
+      #rc-token-row .btn {
+        margin-top: 6px;
+        padding: 6px 10px;
+        font-size: 12px;
+      }
+
+      .rc-warning {
+        display: block;
+        font-size: 11px;
+        color: #b45309;
+        margin-top: 6px;
+      }
+
+      /* Slice 5: Activity panel "Allowed actions" section */
+      #activity-panel .section-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: #374151;
+        margin-top: 4px;
+      }
+
+      #activity-rules {
+        max-height: 140px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .activity-rule {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border: 1px solid #e5e7eb;
+        border-radius: 6px;
+        font-size: 12px;
+        color: #374151;
+      }
+
+      .activity-rule-empty {
+        color: #6b7280;
+        font-size: 12px;
+        font-style: italic;
+      }
+
+      .activity-rule-revoke {
+        flex: 0 0 auto;
+        padding: 2px 8px;
+        font-size: 11px;
+        border: none;
+        border-radius: 4px;
+        background: #ef4444;
+        color: #ffffff;
+        cursor: pointer;
+      }
+
+      .activity-rule-revoke:hover {
+        opacity: 0.9;
+      }
+
       #activity-panel .modal-actions {
         display: flex;
         justify-content: flex-end;
@@ -909,6 +1002,28 @@
         background: #2d2d2d;
         color: #e0e0e0;
         border-color: #444;
+      }
+
+      body.dark-mode #remote-control-card {
+        border-top-color: #333;
+      }
+
+      body.dark-mode #rc-status,
+      body.dark-mode .activity-rule-empty {
+        color: #9ca3af;
+      }
+
+      body.dark-mode #activity-panel .section-title {
+        color: #e0e0e0;
+      }
+
+      body.dark-mode .activity-rule {
+        border-color: #333;
+        color: #e0e0e0;
+      }
+
+      body.dark-mode .rc-warning {
+        color: #fbbf24;
       }
     </style>
   </head>
@@ -1295,6 +1410,53 @@
                   display: none;
                 "
               ></div>
+
+              <!-- Remote control card (slice 5) -->
+              <div id="remote-control-card">
+                <label class="setting-label">Remote Control</label>
+                <div id="rc-status">Checking status…</div>
+                <div class="rc-actions">
+                  <button
+                    class="btn btn-secondary"
+                    id="rc-enabled-btn"
+                    type="button"
+                  >
+                    Enable remote control
+                  </button>
+                  <button
+                    class="btn btn-secondary"
+                    id="rc-readonly-btn"
+                    type="button"
+                  >
+                    Read-only: off
+                  </button>
+                  <button
+                    class="btn btn-secondary"
+                    id="rc-rotate-btn"
+                    type="button"
+                  >
+                    Rotate token
+                  </button>
+                </div>
+                <div id="rc-token-row">
+                  <input
+                    type="text"
+                    class="setting-input"
+                    id="rc-token-input"
+                    readonly
+                  />
+                  <button
+                    class="btn btn-secondary"
+                    id="rc-token-copy"
+                    type="button"
+                  >
+                    Copy
+                  </button>
+                  <small class="rc-warning">
+                    Copy this token now — it will not be shown again.
+                  </small>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1395,6 +1557,8 @@
       <div class="modal-card">
         <h3 class="modal-title">Activity log</h3>
         <div id="activity-log"></div>
+        <h4 class="section-title">Allowed actions</h4>
+        <div id="activity-rules"></div>
         <div class="modal-actions">
           <button class="btn btn-secondary" id="activity-refresh-btn" type="button">
             Refresh
