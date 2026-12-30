@@ -19,6 +19,7 @@ import { spawn } from "child_process";
 import { pathToFileURL } from "url";
 import * as http from "http";
 import * as crypto from "crypto";
+import type { DownloadItem } from "electron";
 
 // Ad blocker - common ad domains
 const adDomains = [
@@ -111,7 +112,10 @@ function openExternalIfSafe(rawUrl: string): boolean {
  * Create the main application window with integrated browser view
  */
 function createWindow() {
-  mainWindow = new BrowserWindow({
+  const iconPath = path.join(app.getAppPath(), "assets", "icon.png");
+  const windowOptions: NonNullable<
+    ConstructorParameters<typeof BrowserWindow>[0]
+  > = {
     width: 1600,
     height: 1000,
     minWidth: 1200,
@@ -123,7 +127,16 @@ function createWindow() {
       sandbox: true,
     },
     show: false,
-  });
+  };
+  // Slice 7: window icon only when the asset actually exists.
+  try {
+    if (fs.existsSync(iconPath)) {
+      windowOptions.icon = iconPath;
+    }
+  } catch {
+    /* icon is cosmetic */
+  }
+  mainWindow = new BrowserWindow(windowOptions);
 
   // Slice 3: page content lives in WebContentsView tabs owned by the tab
   // manager below — never the deprecated BrowserView. The first tab is created
@@ -284,6 +297,10 @@ interface TabState {
   // Slice 6: initial URL handed to createTab; fallback for session/close-reopen
   // bookkeeping while the view has not committed a URL yet.
   pendingUrl: string;
+  // Slice 7: memory saver — frozen via debugger Page.setWebLifecycleState.
+  sleeping: boolean;
+  // Slice 7: last time this tab was active or loading (ms epoch).
+  lastActiveAt: number;
 }
 
 type TabSummary = {
@@ -292,6 +309,7 @@ type TabSummary = {
   url: string;
   active: boolean;
   favicon: string | null;
+  sleeping: boolean;
 };
 type TabsPayload = { tabs: TabSummary[]; activeTabId: string | null };
 
@@ -576,6 +594,7 @@ function tabSummary(tab: TabState): TabSummary {
     url,
     active: tab.id === activeTabId,
     favicon: tab.favicon || null,
+    sleeping: tab.sleeping === true,
   };
 }
 
@@ -651,6 +670,8 @@ function setupTabHandlers(tab: TabState): void {
 
   // Navigation events
   webContents.on("did-start-loading", () => {
+    // Slice 7: loading counts as activity so a loading tab is not slept.
+    tab.lastActiveAt = Date.now();
     if (!isActiveTab(tab)) return;
     mainWindow?.webContents.send("browser-loading", true);
   });
@@ -786,6 +807,8 @@ function createTab(url?: string): TabState {
     dialogs: [],
     favicon: null,
     pendingUrl: wantedUrl,
+    sleeping: false,
+    lastActiveAt: Date.now(),
   };
 
   const previous = getActiveTab();
@@ -810,6 +833,9 @@ function createTab(url?: string): TabState {
 function selectTab(id: string): TabState | null {
   const target = getTab(id);
   if (!target) return null;
+
+  // Slice 7: selecting a sleeping tab wakes it (lifecycle back to active).
+  void wakeTab(target);
 
   const previous = getTab(activeTabId);
   const changed = !previous || previous.id !== target.id;
@@ -848,6 +874,14 @@ function closeTab(id: string): boolean {
   rememberClosedTab(closed);
   tabs.splice(index, 1);
   detachTabView(closed);
+  // Slice 7: release the sleep debugger before the webContents goes away.
+  try {
+    if (closed.view.webContents.debugger.isAttached()) {
+      closed.view.webContents.debugger.detach();
+    }
+  } catch {
+    /* best effort */
+  }
   try {
     closed.view.webContents.close();
   } catch {
@@ -4700,6 +4734,96 @@ function hermesEndpoints(
   };
 }
 
+/**
+ * Slice 7: one place that turns an HTTP status + gateway body into a plain
+ * language failure. `status === 0` means the request never reached the gateway
+ * (network error / timeout). Existing codes (admission_conflict, cancelled,
+ * iteration_budget_exhausted, timeout) stay intact — the code is always part
+ * of the message so callers can map it.
+ */
+type HermesFailure = { code: string; friendly: string; hint: string; message: string };
+
+function describeHermesFailure(
+  status: number,
+  bodyText: string,
+  codeHint?: string
+): HermesFailure {
+  const body = typeof bodyText === "string" ? bodyText : "";
+  let detail = body.slice(0, 300).trim();
+  let parsed: any = null;
+  try {
+    parsed = body ? JSON.parse(body) : null;
+  } catch {
+    parsed = null;
+  }
+  if (parsed && typeof parsed === "object") {
+    const candidate =
+      parsed?.error?.message || parsed?.hermes?.error || parsed?.hermes?.error_code;
+    if (typeof candidate === "string" && candidate) detail = candidate.slice(0, 300);
+  }
+  const serverCode = String(
+    codeHint || parsed?.error?.code || parsed?.hermes?.error_code || ""
+  ).trim();
+
+  let code = "unknown";
+  let friendly = "The gateway answered with an unexpected error";
+  let hint = "Check the gateway logs on the host, then try again.";
+
+  if (status === 401 || status === 403) {
+    code = "auth";
+    friendly = "The API key was rejected — check API_SERVER_KEY on the gateway";
+    hint = "Paste the key from the gateway's API_SERVER_KEY into Settings → Hermes.";
+  } else if (status === 404) {
+    code = "not_found";
+    friendly = "This URL doesn't look like a Hermes API — it usually ends with /v1";
+    hint = "Example base URL: http://127.0.0.1:8642/v1";
+  } else if (status === 408 || status === 504) {
+    code = "timeout";
+    friendly = "The gateway didn't answer in time";
+    hint = "Check the gateway is running and on the same Tailscale network.";
+  } else if (status === 409 || serverCode === "admission_conflict") {
+    code = "admission_conflict";
+    friendly = "Hermes refused the request — another turn is already running on the gateway";
+    hint = "Wait for the running turn to finish, then retry.";
+  } else if (status === 429) {
+    code = "rate_limited";
+    friendly = "The gateway is rate limiting requests";
+    hint = "Wait a few seconds and try again.";
+  } else if (status === 0) {
+    code = "unreachable";
+    friendly = "Can't reach the gateway";
+    hint = "Is it running and on the same Tailscale network?";
+  } else if (status >= 500) {
+    code = "server_error";
+    friendly = "The gateway hit an internal error";
+    hint = "Check the gateway logs on the host, then try again.";
+  } else if (status >= 400) {
+    code = "bad_request";
+    friendly = "The gateway rejected the request";
+    hint = "Check the model name and base URL in Settings → Hermes.";
+  }
+  if (serverCode && code === "unknown") code = serverCode;
+
+  const suffix = `${code}${status ? `, HTTP ${status}` : ""}`;
+  const message = `${friendly} (${suffix})${detail ? `: ${detail}` : ""}`;
+  return { code, friendly, hint, message };
+}
+
+/** Error carrying the extra fields; the message already holds code + friendly text. */
+function hermesFailureError(failure: HermesFailure): Error {
+  const error = new Error(failure.message);
+  error.name = "HermesError";
+  const tagged = error as Error & {
+    errorCode?: string;
+    friendly?: string;
+    hint?: string;
+  };
+  tagged.errorCode = failure.code;
+  tagged.friendly = failure.friendly;
+  tagged.hint = failure.hint;
+  return error;
+}
+
 ipcMain.handle("hermes-set-key", async (event, key: string) => {
   const value = typeof key === "string" ? key.trim() : "";
   const encrypted = safeStorage.isEncryptionAvailable();
@@ -4841,7 +4965,9 @@ ipcMain.handle("hermes-chat", async (event, args: any) => {
       abortError.name = "AbortError";
       throw abortError;
     }
-    throw new Error(`Hermes request failed: ${error?.message || error}`);
+    throw hermesFailureError(
+      describeHermesFailure(0, error?.message || String(error))
+    );
   }
 
   try {
@@ -4855,15 +4981,8 @@ ipcMain.handle("hermes-chat", async (event, args: any) => {
 
     if (!response.ok) {
       const code = data?.error?.code || data?.hermes?.error_code || "";
-      const detail =
-        data?.error?.message || body.slice(0, 300) || response.statusText;
-      if (response.status === 409 || code === "admission_conflict") {
-        throw new Error(
-          `Hermes refused the request (admission_conflict, HTTP 409): ${detail}`
-        );
-      }
-      throw new Error(
-        `Hermes HTTP ${response.status}${code ? ` (${code})` : ""}: ${detail}`
+      throw hermesFailureError(
+        describeHermesFailure(response.status, body, code || undefined)
       );
     }
 
@@ -4962,6 +5081,23 @@ ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
     event.sender.send("hermes-chunk", { requestId: chunkRequestId, delta });
   };
 
+  // Slice 7: live timeline + status + approval + reasoning events. Every
+  // payload carries the requestId so the renderer can ignore stale streams.
+  const sendHermesEvent = (channel: string, payload: unknown): void => {
+    if (event.sender.isDestroyed()) return;
+    const body =
+      payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : {};
+    event.sender.send(channel, { requestId: chunkRequestId, ...body });
+  };
+
+  const sendReasoning = (delta: string): void => {
+    if (!delta) return;
+    if (event.sender.isDestroyed()) return;
+    event.sender.send("hermes-reasoning", { requestId: chunkRequestId, delta });
+  };
+
   let response: Response;
   try {
     response = await fetch(url, {
@@ -4986,7 +5122,9 @@ ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
     if (controller.signal.aborted) {
       throw buildAbortError();
     }
-    throw new Error(`Hermes request failed: ${error?.message || error}`);
+    throw hermesFailureError(
+      describeHermesFailure(0, error?.message || String(error))
+    );
   }
 
   try {
@@ -4999,15 +5137,8 @@ ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
         data = null;
       }
       const code = data?.error?.code || data?.hermes?.error_code || "";
-      const detail =
-        data?.error?.message || body.slice(0, 300) || response.statusText;
-      if (response.status === 409 || code === "admission_conflict") {
-        throw new Error(
-          `Hermes refused the request (admission_conflict, HTTP 409): ${detail}`
-        );
-      }
-      throw new Error(
-        `Hermes HTTP ${response.status}${code ? ` (${code})` : ""}: ${detail}`
+      throw hermesFailureError(
+        describeHermesFailure(response.status, body, code || undefined)
       );
     }
 
@@ -5069,11 +5200,52 @@ ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
     let hermesError = "";
     let sawDone = false;
 
+    // Slice 7: full SSE frames — an `event:` line applies to the `data:` line
+    // that follows it and is reset by the blank line between frames.
+    let currentEvent = "";
+    const handleCustomEvent = (eventName: string, payload: string): void => {
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(payload);
+      } catch {
+        parsed = null;
+      }
+      const body =
+        parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed
+          : { raw: payload };
+      if (eventName === "hermes.tool.progress") {
+        sendHermesEvent("hermes-tool-event", body);
+      } else if (eventName === "hermes.status") {
+        sendHermesEvent("hermes-status", body);
+      } else if (eventName === "approval.request") {
+        sendHermesEvent("hermes-approval", body);
+      }
+    };
+
     const handleLine = (rawLine: string): void => {
       const line = rawLine.replace(/\r$/, "");
+      if (!line.trim()) {
+        currentEvent = "";
+        return;
+      }
+      if (line.startsWith("event:")) {
+        currentEvent = line.slice(6).trim();
+        return;
+      }
       if (!line.startsWith("data:")) return;
       const payload = line.slice(5).trim();
+      const eventName = currentEvent;
+      currentEvent = "";
       if (!payload || sawDone) return;
+      if (
+        eventName === "hermes.tool.progress" ||
+        eventName === "hermes.status" ||
+        eventName === "approval.request"
+      ) {
+        handleCustomEvent(eventName, payload);
+        return;
+      }
       if (payload === "[DONE]") {
         sawDone = true;
         return;
@@ -5105,6 +5277,12 @@ ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
       if (typeof delta === "string" && delta.length > 0) {
         content += delta;
         sendChunk(delta);
+      }
+      // Slice 7: thinking text arrives as `reasoning_content`, never mixed
+      // into the answer content.
+      const reasoning = choice?.delta?.reasoning_content;
+      if (typeof reasoning === "string" && reasoning.length > 0) {
+        sendReasoning(reasoning);
       }
     };
 
@@ -5802,6 +5980,662 @@ ipcMain.handle("remote-control-rotate-token", async () => {
 });
 
 /**
+ * Slice 7: connect helpers, external opens, update check, privacy, downloads
+ * and the memory saver (tab sleeping).
+ */
+
+const HERMES_CONNECT_TIMEOUT_MS = 15_000;
+
+type HermesConnectError = { code: string; message: string; hint: string };
+type HermesConnectResult = {
+  ok: boolean;
+  latencyMs: number;
+  reply?: string;
+  error?: HermesConnectError;
+};
+
+/**
+ * Friendly connection test: one tiny chat completion against `baseUrl`.
+ * Keys passed in the args win; otherwise the stored key is used. A request
+ * without any key is still attempted (the gateway answers 401 → `auth`).
+ */
+ipcMain.handle("hermes-connect-test", async (event, args: any): Promise<HermesConnectResult> => {
+  const startedAt = Date.now();
+  const baseUrl = String(args?.baseUrl || "").trim();
+  const profile = String(args?.profile || "").trim();
+  const model = String(args?.model || "").trim();
+  const argKey = typeof args?.apiKey === "string" ? args.apiKey.trim() : "";
+  if (!baseUrl) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: {
+        code: "not_found",
+        message: "This URL doesn't look like a Hermes API — it usually ends with /v1",
+        hint: "Example base URL: http://127.0.0.1:8642/v1",
+      },
+    };
+  }
+
+  let chatUrl = "";
+  try {
+    chatUrl = hermesEndpoints(baseUrl, profile).url;
+  } catch (error: any) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: {
+        code: "not_found",
+        message: "This URL doesn't look like a Hermes API — it usually ends with /v1",
+        hint: error?.message || "Example base URL: http://127.0.0.1:8642/v1",
+      },
+    };
+  }
+
+  let apiKey = argKey;
+  if (!apiKey) {
+    try {
+      apiKey = readHermesKey() || "";
+    } catch {
+      apiKey = "";
+    }
+  }
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("Timed out"));
+  }, HERMES_CONNECT_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetch(chatUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model: model || "hermes-agent",
+        messages: [{ role: "user", content: "Reply with: pong" }],
+        max_tokens: 32,
+        temperature: 0,
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+  } catch (error: any) {
+    clearTimeout(timer);
+    const latencyMs = Date.now() - startedAt;
+    if (timedOut || controller.signal.aborted) {
+      return {
+        ok: false,
+        latencyMs,
+        error: {
+          code: "timeout",
+          message: "The gateway didn't answer within 15 s",
+          hint: "Check the gateway is running and on the same Tailscale network.",
+        },
+      };
+    }
+    return {
+      ok: false,
+      latencyMs,
+      error: {
+        code: "unreachable",
+        message: `Can't reach the gateway at ${baseUrl}. Is it running and on the same Tailscale network?`,
+        hint: "Check the base URL in Settings → Hermes (no trailing slash needed).",
+      },
+    };
+  }
+
+  try {
+    const latencyMs = Date.now() - startedAt;
+    const body = await response.text();
+    if (!response.ok) {
+      const failure = describeHermesFailure(response.status, body);
+      return {
+        ok: false,
+        latencyMs,
+        error: { code: failure.code, message: failure.friendly, hint: failure.hint },
+      };
+    }
+    let data: any = null;
+    try {
+      data = body ? JSON.parse(body) : null;
+    } catch {
+      data = null;
+    }
+    const choice =
+      Array.isArray(data?.choices) && data.choices.length > 0 ? data.choices[0] : null;
+    if (!choice) {
+      const failure = describeHermesFailure(404, body);
+      return {
+        ok: false,
+        latencyMs,
+        error: { code: failure.code, message: failure.friendly, hint: failure.hint },
+      };
+    }
+    const reply = String(choice?.message?.content ?? "").trim().slice(0, 200);
+    const finishReason = String(choice?.finish_reason || "stop");
+    if (finishReason === "error" || finishReason === "cancelled") {
+      const errorCode =
+        typeof data?.hermes?.error_code === "string" && data.hermes.error_code
+          ? data.hermes.error_code
+          : "unknown";
+      return {
+        ok: false,
+        latencyMs,
+        error: {
+          code: errorCode,
+          message:
+            String(data?.hermes?.error || "").trim() ||
+            `The gateway ended the turn with finish_reason "${finishReason}"`,
+          hint: "Check the gateway logs on the host, then try again.",
+        },
+      };
+    }
+    return { ok: true, latencyMs, reply };
+  } catch (error: any) {
+    if (timedOut) {
+      return {
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        error: {
+          code: "timeout",
+          message: "The gateway didn't answer within 15 s",
+          hint: "Check the gateway is running and on the same Tailscale network.",
+        },
+      };
+    }
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: {
+        code: "unknown",
+        message: error?.message || String(error),
+        hint: "Check the gateway logs on the host, then try again.",
+      },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+const LMSTUDIO_BASE_URLS = [
+  "http://127.0.0.1:1234/v1",
+  "http://localhost:1234/v1",
+];
+const LMSTUDIO_DETECT_TIMEOUT_MS = 2500;
+
+/** Probe the two loopback LM Studio URLs; never throws. */
+ipcMain.handle("lmstudio-detect", async () => {
+  let lastError = "No LM Studio server found on 127.0.0.1:1234 or localhost:1234";
+  for (const base of LMSTUDIO_BASE_URLS) {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error("Timed out")),
+      LMSTUDIO_DETECT_TIMEOUT_MS
+    );
+    try {
+      const response = await fetch(`${base}/models`, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      const body = await response.text();
+      if (!response.ok) {
+        lastError = `LM Studio at ${base} answered HTTP ${response.status}`;
+        continue;
+      }
+      let data: any = null;
+      try {
+        data = body ? JSON.parse(body) : null;
+      } catch {
+        data = null;
+      }
+      const models: string[] = Array.isArray(data?.data)
+        ? data.data
+            .map((entry: any) => (typeof entry?.id === "string" ? entry.id : ""))
+            .filter((id: string) => id.length > 0)
+        : [];
+      return { reachable: true, models, baseUrl: base };
+    } catch (error: any) {
+      lastError = controller.signal.aborted
+        ? `LM Studio did not answer at ${base} within 2.5 s`
+        : `LM Studio is not answering at ${base}: ${error?.message || String(error)}`;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { reachable: false, models: [], error: lastError };
+});
+
+/** Slice 7: open an https link in the system browser (renderer requests only). */
+ipcMain.handle("open-external", async (event, rawUrl: string) => {
+  const value = String(rawUrl || "").trim();
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") {
+      return { ok: false, error: "Only https links can be opened" };
+    }
+  } catch {
+    return { ok: false, error: "Invalid URL" };
+  }
+  try {
+    await shell.openExternal(value);
+    return { ok: true };
+  } catch (error: any) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+const UPDATE_CHECK_URL =
+  "https://api.github.com/repos/kaduxo/AI-Browser/releases/latest";
+const UPDATE_CHECK_TIMEOUT_MS = 2500;
+
+function parseSemverParts(
+  raw: string
+): { nums: [number, number, number]; pre: string } | null {
+  const match = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?/.exec(
+    String(raw || "").trim()
+  );
+  if (!match) return null;
+  return {
+    nums: [Number(match[1]) || 0, Number(match[2]) || 0, Number(match[3]) || 0],
+    pre: match[4] || "",
+  };
+}
+
+/** 1 when a > b, -1 when a < b, 0 when equal (missing parts count as 0). */
+function compareSemver(a: string, b: string): number {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa.nums[i] !== pb.nums[i]) return pa.nums[i] > pb.nums[i] ? 1 : -1;
+  }
+  if (pa.pre === pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return pa.pre > pb.pre ? 1 : -1;
+}
+
+/** Check the latest GitHub release against app.getVersion(); never throws. */
+ipcMain.handle("update-check", async () => {
+  let current = "";
+  try {
+    current = app.getVersion();
+  } catch {
+    current = "";
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("Timed out"));
+  }, UPDATE_CHECK_TIMEOUT_MS);
+  try {
+    const response = await fetch(UPDATE_CHECK_URL, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": `AI-Browser/${current || "0.0.0"}`,
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return {
+        current,
+        available: false,
+        error: `GitHub answered HTTP ${response.status}`,
+      };
+    }
+    const data: any = await response.json().catch(() => null);
+    const tag = typeof data?.tag_name === "string" ? data.tag_name.trim() : "";
+    const latest = tag.replace(/^v/i, "");
+    const url = typeof data?.html_url === "string" ? data.html_url : "";
+    if (!latest) {
+      return { current, available: false, error: "No release tag found" };
+    }
+    const available = compareSemver(latest, current) > 0;
+    return { current, latest, tag, url, available };
+  } catch (error: any) {
+    return {
+      current,
+      available: false,
+      error: timedOut
+        ? "The update check timed out"
+        : error?.message || String(error),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+/** Slice 7: clear cookies/storage and/or the HTTP cache for the default session. */
+ipcMain.handle("clear-browsing-data", async (event, what: string) => {
+  const mode = what === "cookies" || what === "cache" || what === "all" ? what : "all";
+  try {
+    if (mode === "cookies" || mode === "all") {
+      await session.defaultSession.clearStorageData({
+        storages: [
+          "cookies",
+          "localstorage",
+          "indexdb",
+          "serviceworkers",
+          "cachestorage",
+        ],
+      });
+    }
+    if (mode === "cache" || mode === "all") {
+      await session.defaultSession.clearCache();
+    }
+    return { ok: true };
+  } catch (error: any) {
+    console.error("[Privacy] clear-browsing-data failed:", error?.message || error);
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+/**
+ * Slice 7: downloads — ring buffer (last 50) fed by the default session's
+ * `will-download`, plus events + IPC for list/cancel/open/clear.
+ */
+
+type DownloadState = "progressing" | "completed" | "cancelled" | "interrupted";
+type DownloadRecord = {
+  id: string;
+  filename: string;
+  url: string;
+  totalBytes: number;
+  receivedBytes: number;
+  state: DownloadState;
+  path?: string;
+  startedAt: number;
+};
+
+const DOWNLOADS_MAX = 50;
+const DOWNLOAD_EMIT_INTERVAL_MS = 250;
+const downloads: DownloadRecord[] = [];
+const downloadItems = new Map<string, DownloadItem>();
+let downloadSeq = 0;
+
+function downloadsPayload(): { downloads: DownloadRecord[] } {
+  return { downloads: downloads.map((record) => ({ ...record })) };
+}
+
+function emitDownloadsUpdated(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    mainWindow.webContents.send("downloads-updated", downloadsPayload());
+  } catch (error: any) {
+    console.error("[Downloads] emit failed:", error?.message || error);
+  }
+}
+
+function findDownload(id: unknown): DownloadRecord | null {
+  const wanted = typeof id === "string" ? id.trim() : "";
+  if (!wanted) return null;
+  return downloads.find((record) => record.id === wanted) || null;
+}
+
+function setupDownloads(): void {
+  session.defaultSession.on("will-download", (event, item) => {
+    try {
+      downloadSeq += 1;
+      const id = `dl${downloadSeq}`;
+      const record: DownloadRecord = {
+        id,
+        filename: item.getFilename(),
+        url: item.getURL(),
+        totalBytes: item.getTotalBytes(),
+        receivedBytes: item.getReceivedBytes(),
+        state: "progressing",
+        startedAt: Date.now(),
+      };
+      try {
+        const savePath = item.getSavePath();
+        if (savePath) record.path = savePath;
+      } catch {
+        /* path may not be known yet */
+      }
+      downloads.push(record);
+      if (downloads.length > DOWNLOADS_MAX) {
+        downloads.splice(0, downloads.length - DOWNLOADS_MAX);
+      }
+      downloadItems.set(id, item);
+      emitDownloadsUpdated();
+
+      let lastEmitAt = Date.now();
+      item.on("updated", (updateEvent, state) => {
+        try {
+          record.receivedBytes = item.getReceivedBytes();
+          record.totalBytes = item.getTotalBytes();
+          const name = item.getFilename();
+          if (name) record.filename = name;
+          if (state === "interrupted") record.state = "interrupted";
+          const now = Date.now();
+          if (now - lastEmitAt >= DOWNLOAD_EMIT_INTERVAL_MS) {
+            lastEmitAt = now;
+            emitDownloadsUpdated();
+          }
+        } catch {
+          /* progress updates must never break the download */
+        }
+      });
+
+      item.once("done", (doneEvent, state) => {
+        try {
+          record.receivedBytes = item.getReceivedBytes();
+          record.totalBytes = item.getTotalBytes();
+          record.state =
+            state === "completed"
+              ? "completed"
+              : state === "cancelled"
+              ? "cancelled"
+              : "interrupted";
+          try {
+            const savePath = item.getSavePath();
+            if (savePath) record.path = savePath;
+          } catch {
+            /* ignore */
+          }
+          downloadItems.delete(id);
+          emitDownloadsUpdated();
+        } catch (error: any) {
+          console.error("[Downloads] done handler failed:", error?.message || error);
+        }
+      });
+    } catch (error: any) {
+      console.error("[Downloads] will-download failed:", error?.message || error);
+    }
+  });
+}
+
+ipcMain.handle("downloads-list", async () => downloadsPayload());
+
+ipcMain.handle("download-cancel", async (event, id: string) => {
+  const record = findDownload(id);
+  const item = record ? downloadItems.get(record.id) : undefined;
+  if (!record || !item) return { ok: false };
+  try {
+    item.cancel();
+    return { ok: true };
+  } catch (error: any) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle("download-open", async (event, id: string) => {
+  const record = findDownload(id);
+  if (!record) return { ok: false, error: "Download not found" };
+  if (record.state !== "completed") {
+    return { ok: false, error: "This download hasn't finished yet" };
+  }
+  const filePath = record.path || "";
+  if (!filePath) return { ok: false, error: "No file was saved for this download" };
+  try {
+    const openError = await shell.openPath(filePath);
+    return openError ? { ok: false, error: openError } : { ok: true };
+  } catch (error: any) {
+    return { ok: false, error: error?.message || String(error) };
+  }
+});
+
+ipcMain.handle("downloads-clear", async () => {
+  for (let i = downloads.length - 1; i >= 0; i -= 1) {
+    if (downloads[i].state !== "progressing") downloads.splice(i, 1);
+  }
+  emitDownloadsUpdated();
+  return { ok: true };
+});
+
+/**
+ * Slice 7: memory saver. Inactive tabs idle longer than `tabSleepMinutes` are
+ * frozen via the DevTools protocol (debugger stays attached while sleeping);
+ * selecting the tab thaws it and detaches. Setting persisted in
+ * userData/tab-sleep.json as `{ minutes }` (0 = off, the default).
+ */
+
+const TAB_SLEEP_TICK_MS = 60_000;
+const TAB_SLEEP_MAX_MINUTES = 24 * 60;
+let tabSleepMinutes = 0;
+let tabSleepTimer: ReturnType<typeof setInterval> | null = null;
+
+function tabSleepFile(): string {
+  return path.join(app.getPath("userData"), "tab-sleep.json");
+}
+
+function loadTabSleepSetting(): void {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(tabSleepFile(), "utf8"));
+    if (parsed && typeof parsed.minutes === "number" && Number.isFinite(parsed.minutes)) {
+      tabSleepMinutes = clampInt(parsed.minutes, 0, TAB_SLEEP_MAX_MINUTES);
+    }
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error("[Sleep] Failed to load tab-sleep.json:", error?.message || error);
+    }
+  }
+}
+
+function saveTabSleepSetting(): void {
+  const file = tabSleepFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ minutes: tabSleepMinutes }, null, 2),
+      { encoding: "utf8", mode: 0o600 }
+    );
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort */
+    }
+  } catch (error: any) {
+    console.error("[Sleep] Failed to save tab-sleep.json:", error?.message || error);
+  }
+}
+
+/** Freeze a tab. The debugger stays attached while it sleeps. */
+async function sleepTab(tab: TabState): Promise<void> {
+  if (tab.sleeping) return;
+  try {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    const dbg = wc.debugger;
+    if (!dbg.isAttached()) dbg.attach("1.3");
+    await dbg.sendCommand("Page.setWebLifecycleState", { state: "frozen" });
+    tab.sleeping = true;
+  } catch (error: any) {
+    console.warn("[Sleep] Could not sleep tab:", error?.message || error);
+    tab.sleeping = false;
+    try {
+      const wc = tab.view.webContents;
+      if (wc.debugger.isAttached()) wc.debugger.detach();
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+/** Thaw a tab (safe to call on an awake tab — it only refreshes activity). */
+async function wakeTab(tab: TabState): Promise<void> {
+  tab.lastActiveAt = Date.now();
+  if (!tab.sleeping) return;
+  tab.sleeping = false;
+  try {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    if (wc.debugger.isAttached()) {
+      try {
+        await wc.debugger.sendCommand("Page.setWebLifecycleState", { state: "active" });
+      } catch {
+        /* page may already be active */
+      }
+      try {
+        wc.debugger.detach();
+      } catch {
+        /* best effort */
+      }
+    }
+  } catch (error: any) {
+    console.warn("[Sleep] Could not wake tab:", error?.message || error);
+  }
+}
+
+function sweepSleepingTabs(): void {
+  const minutes = tabSleepMinutes;
+  if (!minutes || minutes <= 0) return;
+  const cutoff = Date.now() - minutes * 60_000;
+  for (const tab of tabs) {
+    if (tab.id === activeTabId) {
+      tab.lastActiveAt = Date.now();
+      continue;
+    }
+    if (tab.sleeping) continue;
+    if (tab.lastActiveAt > cutoff) continue;
+    void sleepTab(tab).then(() => {
+      if (tab.sleeping) emitTabsUpdated();
+    });
+  }
+}
+
+function startTabSleepTimer(): void {
+  if (tabSleepTimer) {
+    clearInterval(tabSleepTimer);
+    tabSleepTimer = null;
+  }
+  tabSleepTimer = setInterval(() => {
+    try {
+      sweepSleepingTabs();
+    } catch (error: any) {
+      console.error("[Sleep] sweep failed:", error?.message || error);
+    }
+  }, TAB_SLEEP_TICK_MS);
+}
+
+ipcMain.handle("tab-sleep-set", async (event, args: any) => {
+  const raw = args && typeof args === "object" ? Number((args as any).minutes) : 0;
+  tabSleepMinutes = Number.isFinite(raw) ? clampInt(raw, 0, TAB_SLEEP_MAX_MINUTES) : 0;
+  saveTabSleepSetting();
+  if (tabSleepMinutes <= 0) {
+    // Turning the feature off wakes everything that was frozen.
+    for (const tab of tabs) {
+      if (tab.sleeping) {
+        void wakeTab(tab).then(() => emitTabsUpdated());
+      }
+    }
+  }
+  return { ok: true, minutes: tabSleepMinutes };
+});
+
+ipcMain.handle("tab-sleep-get", async () => ({ minutes: tabSleepMinutes }));
+
+/**
  * App lifecycle
  */
 
@@ -5821,10 +6655,13 @@ if (!gotSingleInstanceLock) {
   app.whenReady().then(() => {
     loadRemoteConfig();
     loadPermissionRules();
+    loadTabSleepSetting();
     setupAdBlocker();
     setupNetworkRecorder();
+    setupDownloads();
     createWindow();
     startRemoteControl();
+    startTabSleepTimer();
   });
 }
 

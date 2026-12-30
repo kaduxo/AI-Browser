@@ -55,6 +55,7 @@
       "packagerConfig": {
         "name": "AI Browser",
         "executableName": "ai-browser",
+        "icon": "assets/icon",
         "asar": true
       },
       "makers": [

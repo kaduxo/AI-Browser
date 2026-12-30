@@ -12,6 +12,45 @@ A powerful Electron-based desktop browser with integrated AI assistance, Inspire
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Code%20of%20Conduct-Contributor%20Covenant-purple.svg)](CODE_OF_CONDUCT.md)
 
+## What's new in v2.1
+
+- **Onboarding wizard**: first launch walks through three steps — welcome +
+  theme picker, provider choice (LM Studio / Anthropic / Hermes), and a
+  summary — then saves settings. Re-open it any time from Settings → **Run
+  setup again**.
+- **LM Studio auto-detect**: the wizard's "Detect LM Studio" button probes the
+  local LM Studio server and fills the model list and base URL for you.
+- **Hermes connect test**: a "Test connection" button sends a tiny chat
+  request to the configured Hermes gateway and reports latency + reply or a
+  plain-language error with a hint (unreachable, bad key, wrong URL, timeout).
+- **Markdown chat**: assistant replies render safely (fenced code blocks with
+  a Copy button, inline code, bold/italic, headings, lists, links, quotes,
+  rules). **Prompt chips** suggest first questions on an empty chat, and each
+  message has hover actions: Copy, Regenerate (assistant) and Delete. Failed
+  requests show a friendly error card with a Retry button instead of a raw
+  exception.
+- **Live agent tool-call timeline**: while the Hermes agent works, the chat
+  shows an **Agent activity** card with one row per tool call (emoji + label,
+  spinner while running, ✓ when done). When the answer finishes the card
+  collapses to a `🧰 N tool calls ▾` summary you can expand. The timeline is
+  driven by the gateway's SSE `hermes.tool.progress` events (plus
+  `hermes.status` and `approval.request`), alongside streamed
+  `reasoning_content` shown in a collapsible Thinking block.
+- **Help overlay**: press `?` (or the toolbar `?` button) for the shortcut
+  table, agent mode notes, permission tiers and where local data lives.
+- **English / Português UI**: language selector in Settings → Appearance, with
+  the initial language picked from your system locale.
+- **Update check banner**: on startup the app asks GitHub for the latest
+  release and shows a dismissible "vX.Y.Z available — View release" banner in
+  the sidebar when a newer version exists.
+- **Privacy & downloads panel**: Settings gains a "Clear browsing data" action
+  (cookies, storage, cache) and a downloads list with cancel/open/clear.
+- **Tab sleeping (memory saver)**: optionally freeze inactive tabs after 15,
+  30 or 60 minutes in Settings → Browser; they wake automatically when
+  selected.
+- **App icon**: new 512×512 flat icon (`assets/icon.svg` / `assets/icon.png`),
+  wired into the Electron Forge packager config.
+
 ## Features
 
 ### 🌐 Full-Featured Browser

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="AI Browser">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="glyph" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="448" height="448" rx="104" ry="104" fill="url(#bg)"/>
+  <path d="M162 148 H350 A34 34 0 0 1 384 182 V298 A34 34 0 0 1 350 332 H232 L176 380 L186 332 H162 A34 34 0 0 1 128 298 V182 A34 34 0 0 1 162 148 Z" fill="#FFFFFF"/>
+  <rect x="160" y="194" width="192" height="10" rx="5" ry="5" fill="url(#glyph)"/>
+  <circle cx="210" cy="258" r="14" fill="url(#glyph)"/>
+  <circle cx="256" cy="258" r="14" fill="url(#glyph)"/>
+  <circle cx="302" cy="258" r="14" fill="url(#glyph)"/>
+</svg>

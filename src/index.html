@@ -2201,6 +2201,806 @@
       }
 
       /* ===================================================================
+         Slice 7: friendly UI (agent activity, markdown, chips, onboarding…)
+         =================================================================== */
+      .agent-activity {
+        max-width: 82%;
+        align-self: flex-start;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--card-bg);
+        color: var(--text);
+        box-shadow: var(--shadow-sm);
+        font-size: 12.5px;
+      }
+
+      .agent-activity-title {
+        font-weight: 650;
+        color: var(--muted);
+        font-size: 11.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-bottom: 6px;
+      }
+
+      .agent-activity-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .agent-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .agent-row-emoji {
+        flex: 0 0 auto;
+      }
+
+      .agent-row-label {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .agent-row-status {
+        flex: 0 0 auto;
+        width: 16px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+      }
+
+      .agent-row-status.done {
+        color: var(--success);
+      }
+
+      .agent-spinner {
+        display: inline-block;
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        border: 2px solid var(--border);
+        border-top-color: var(--accent);
+        animation: spin 0.9s linear infinite;
+      }
+
+      /* Thinking block (live + folded) */
+      .thinking-block {
+        max-width: 82%;
+        align-self: flex-start;
+        border-left: 2px solid var(--border-strong);
+        padding: 2px 0 2px 10px;
+        margin: 0;
+        color: var(--muted);
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+      }
+
+      .message-extras .thinking-block {
+        max-width: 100%;
+        margin-top: 6px;
+      }
+
+      .thinking-summary {
+        cursor: pointer;
+        list-style: none;
+        user-select: none;
+        color: var(--muted);
+        font-size: 11.5px;
+        outline: none;
+      }
+
+      .thinking-summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .thinking-text {
+        margin-top: 6px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        line-height: 1.5;
+        max-height: 220px;
+        overflow-y: auto;
+      }
+
+      /* Folded 🧰 tool-call summary under an assistant message */
+      .message-extras {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+        margin-top: 4px;
+      }
+
+      .tool-summary {
+        font-size: 11.5px;
+        color: var(--muted);
+      }
+
+      .tool-summary-toggle {
+        background: none;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-pill);
+        padding: 3px 10px;
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 11.5px;
+        cursor: pointer;
+      }
+
+      .tool-summary-toggle:hover {
+        color: var(--text);
+        border-color: var(--border-strong);
+      }
+
+      .tool-summary-list {
+        margin-top: 6px;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--card-bg);
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .tool-summary-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .tool-summary-label {
+        flex: 1 1 auto;
+        min-width: 0;
+        color: var(--text);
+      }
+
+      .tool-summary-check {
+        color: var(--success);
+      }
+
+      /* Markdown in assistant bubbles */
+      .message-content.md {
+        white-space: normal;
+      }
+
+      .message-content.md .md-p {
+        margin: 0 0 8px;
+        white-space: pre-wrap;
+      }
+
+      .message-content.md .md-p:last-child {
+        margin-bottom: 0;
+      }
+
+      .md-h {
+        margin: 10px 0 6px;
+        line-height: 1.3;
+        font-weight: 650;
+      }
+
+      .md-h3 {
+        font-size: 15px;
+      }
+
+      .md-h4 {
+        font-size: 14px;
+      }
+
+      .md-h5,
+      .md-h6 {
+        font-size: 13px;
+      }
+
+      .md-list {
+        margin: 0 0 8px;
+        padding-left: 20px;
+      }
+
+      .md-list li {
+        margin: 2px 0;
+      }
+
+      .md-quote {
+        margin: 0 0 8px;
+        padding: 2px 0 2px 10px;
+        border-left: 3px solid var(--border-strong);
+        color: var(--muted);
+      }
+
+      .md-hr {
+        border: none;
+        border-top: 1px solid var(--border);
+        margin: 10px 0;
+      }
+
+      .md-link {
+        color: var(--accent-strong);
+        text-decoration: underline;
+        cursor: pointer;
+      }
+
+      .md-inline-code {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        padding: 1px 5px;
+        border-radius: var(--radius-xs);
+        background: var(--code-bg);
+        color: var(--code-fg);
+      }
+
+      .md-code {
+        margin: 8px 0;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        overflow: hidden;
+        background: var(--code-bg);
+        color: var(--code-fg);
+      }
+
+      .md-code-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 4px 10px;
+        background: var(--panel-2);
+        border-bottom: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 11px;
+      }
+
+      .md-code-lang {
+        font-family: var(--font-mono);
+        text-transform: lowercase;
+      }
+
+      .md-copy-btn {
+        background: none;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-xs);
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 11px;
+        padding: 2px 8px;
+        cursor: pointer;
+      }
+
+      .md-copy-btn:hover {
+        color: var(--text);
+        border-color: var(--border-strong);
+      }
+
+      .md-code-body {
+        margin: 0;
+        padding: 10px 12px;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.55;
+        white-space: pre;
+      }
+
+      .message.user .md-inline-code,
+      .message.user .md-code {
+        background: rgba(0, 0, 0, 0.25);
+        border-color: transparent;
+        color: #ffffff;
+      }
+
+      /* Hover message actions */
+      .message-actions {
+        display: flex;
+        gap: 4px;
+        margin-top: 3px;
+        opacity: 0;
+        transition: opacity 0.15s ease;
+      }
+
+      .message:hover .message-actions,
+      .message:focus-within .message-actions {
+        opacity: 1;
+      }
+
+      .message-action-btn {
+        background: none;
+        border: 1px solid transparent;
+        border-radius: var(--radius-xs);
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 10.5px;
+        padding: 2px 6px;
+        cursor: pointer;
+      }
+
+      .message-action-btn:hover {
+        color: var(--text);
+        background: var(--hover-soft);
+        border-color: var(--border);
+      }
+
+      .message-action-btn.danger:hover {
+        color: var(--danger-fg);
+        border-color: var(--danger-soft);
+      }
+
+      /* Prompt chips (empty chat state) */
+      #prompt-chips {
+        display: none;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+
+      .prompt-chip {
+        background: var(--accent-soft);
+        border: 1px solid var(--badge-border);
+        color: var(--badge-fg);
+        border-radius: var(--radius-pill);
+        padding: 5px 12px;
+        font-family: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        transition: transform 0.15s ease, background-color 0.2s ease;
+      }
+
+      .prompt-chip:hover {
+        transform: translateY(-1px);
+        background: var(--badge-bg);
+      }
+
+      /* Friendly error card (keeps .message/.message-content) */
+      .message.error .message-content.error-content {
+        background: var(--danger-soft);
+        border: 1px solid var(--danger);
+        color: var(--danger-fg);
+        white-space: normal;
+        padding: 12px 14px;
+      }
+
+      .error-card-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 650;
+        margin-bottom: 4px;
+      }
+
+      .error-card-message {
+        line-height: 1.5;
+      }
+
+      .error-card-hint {
+        margin-top: 4px;
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+
+      .error-card-actions {
+        margin-top: 10px;
+        display: flex;
+        gap: 8px;
+      }
+
+      .error-card-actions .btn {
+        padding: 5px 12px;
+        font-size: 12px;
+      }
+
+      /* Update banner (top of sidebar) */
+      #update-banner {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 12px;
+        background: var(--accent-soft);
+        border-bottom: 1px solid var(--border);
+        flex: 0 0 auto;
+      }
+
+      .update-banner-link {
+        flex: 1 1 auto;
+        min-width: 0;
+        text-align: left;
+        background: none;
+        border: none;
+        color: var(--accent-strong);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 550;
+        cursor: pointer;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .update-banner-link:hover {
+        text-decoration: underline;
+      }
+
+      .update-banner-dismiss {
+        flex: 0 0 auto;
+        background: none;
+        border: none;
+        color: var(--muted);
+        font-size: 15px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 2px 4px;
+      }
+
+      .update-banner-dismiss:hover {
+        color: var(--text);
+      }
+
+      /* Help modal */
+      #help-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 20000;
+        display: none;
+        background: var(--overlay);
+        backdrop-filter: blur(4px);
+        align-items: center;
+        justify-content: center;
+        padding: var(--space-6);
+        animation: overlayIn 0.18s ease-out both;
+      }
+
+      #help-modal .modal-card {
+        width: 680px;
+        max-height: 88vh;
+        overflow-y: auto;
+      }
+
+      .help-section {
+        margin-top: 4px;
+      }
+
+      .help-section-title {
+        font-size: 11.5px;
+        font-weight: 650;
+        text-transform: uppercase;
+        letter-spacing: 0.07em;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+
+      .help-body {
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: var(--text);
+        margin-bottom: 6px;
+      }
+
+      .help-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+      }
+
+      .help-table td {
+        padding: 4px 6px;
+        border-bottom: 1px solid var(--border);
+        vertical-align: top;
+      }
+
+      .help-table td:first-child {
+        white-space: nowrap;
+        width: 190px;
+      }
+
+      .help-key {
+        display: inline-block;
+        padding: 1px 6px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-xs);
+        background: var(--panel-2);
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+      }
+
+      .help-list {
+        padding-left: 18px;
+        font-size: 12.5px;
+        line-height: 1.55;
+        margin-bottom: 6px;
+      }
+
+      .help-list li {
+        margin: 3px 0;
+      }
+
+      /* Onboarding wizard */
+      #onboarding-overlay {
+        position: fixed;
+        inset: 0;
+        z-index: 21000;
+        display: none;
+        background: var(--overlay);
+        backdrop-filter: blur(6px);
+        align-items: center;
+        justify-content: center;
+        padding: var(--space-6);
+        animation: overlayIn 0.2s ease-out both;
+      }
+
+      #onboarding-overlay .onboarding-card {
+        width: 620px;
+        max-height: 90vh;
+        overflow-y: auto;
+      }
+
+      .ob-dots {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        justify-content: center;
+        margin-bottom: 2px;
+      }
+
+      .ob-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--border-strong);
+        transition: background-color 0.2s ease, transform 0.2s ease;
+      }
+
+      .ob-dot.active {
+        background: var(--accent);
+        transform: scale(1.25);
+      }
+
+      .ob-dot.done {
+        background: var(--accent-strong);
+        opacity: 0.7;
+      }
+
+      .ob-lead {
+        font-size: 13px;
+        color: var(--muted);
+        line-height: 1.5;
+      }
+
+      .ob-feature-list {
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin: 4px 0;
+      }
+
+      .ob-feature-list li {
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--panel-2);
+        line-height: 1.45;
+      }
+
+      .ob-feature-title {
+        display: block;
+        font-weight: 650;
+        font-size: 13px;
+      }
+
+      .ob-feature-body {
+        display: block;
+        font-size: 12px;
+        color: var(--muted);
+        margin-top: 2px;
+      }
+
+      .ob-provider-cards {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin: 4px 0 10px;
+      }
+
+      .ob-provider-card {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        background: var(--panel-2);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 13px;
+        text-align: left;
+        cursor: pointer;
+        transition: border-color 0.18s ease, transform 0.15s ease,
+          box-shadow 0.18s ease;
+      }
+
+      .ob-provider-card:hover {
+        border-color: var(--border-strong);
+        transform: translateY(-1px);
+      }
+
+      .ob-provider-card.selected {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 3px var(--focus-ring);
+        background: var(--accent-soft);
+      }
+
+      .ob-provider-card small {
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.4;
+      }
+
+      .ob-provider-panel {
+        display: none;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--panel-2);
+        margin-bottom: 4px;
+      }
+
+      .ob-provider-panel .setting-group {
+        margin-top: 8px;
+      }
+
+      .ob-summary {
+        white-space: pre-line;
+        font-size: 13px;
+        line-height: 1.55;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--panel-2);
+      }
+
+      .ob-skip-link {
+        background: none;
+        border: none;
+        color: var(--muted);
+        font-family: inherit;
+        font-size: 12px;
+        text-decoration: underline;
+        cursor: pointer;
+        padding: 4px;
+      }
+
+      .ob-skip-link:hover {
+        color: var(--text);
+      }
+
+      /* Hermes connect result + wizard status lines */
+      #hermes-connect-result,
+      #ob-hermes-result,
+      #ob-lmstudio-status {
+        display: none;
+        margin-top: var(--space-2);
+        padding: 8px 10px;
+        border-radius: var(--radius-sm);
+        border: 1px solid transparent;
+        font-size: 12.5px;
+        line-height: 1.45;
+        word-break: break-word;
+      }
+
+      #hermes-connect-result[data-state="pending"],
+      #ob-hermes-result[data-state="pending"],
+      #ob-lmstudio-status[data-state="pending"] {
+        background: var(--warning-soft);
+        color: var(--warning-fg);
+      }
+
+      #hermes-connect-result[data-state="ok"],
+      #ob-hermes-result[data-state="ok"],
+      #ob-lmstudio-status[data-state="ok"] {
+        background: var(--success-soft);
+        color: var(--success-fg);
+      }
+
+      #hermes-connect-result[data-state="error"],
+      #ob-hermes-result[data-state="error"],
+      #ob-lmstudio-status[data-state="error"] {
+        background: var(--danger-soft);
+        color: var(--danger-fg);
+      }
+
+      .connect-hint {
+        display: block;
+        margin-top: 4px;
+        opacity: 0.85;
+        font-size: 11.5px;
+      }
+
+      .hermes-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: var(--space-3);
+      }
+
+      /* Privacy card: downloads + tab sleep */
+      .privacy-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 4px;
+      }
+
+      #downloads-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 8px;
+        max-height: 200px;
+        overflow-y: auto;
+      }
+
+      .downloads-empty {
+        color: var(--muted);
+        font-size: 12px;
+        font-style: italic;
+      }
+
+      .download-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 8px;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        background: var(--card-bg);
+      }
+
+      .download-info {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+
+      .download-name {
+        font-size: 12.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .download-meta {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 1px;
+      }
+
+      .download-action {
+        padding: 4px 10px;
+        font-size: 11.5px;
+        flex: 0 0 auto;
+      }
+
+      .tab-sleeping {
+        flex: 0 0 auto;
+        font-size: 10.5px;
+        opacity: 0.85;
+      }
+
+      #help-btn {
+        font-weight: 700;
+      }
+
+      /* ===================================================================
          Reduced motion
          =================================================================== */
       @media (prefers-reduced-motion: reduce) {
@@ -2239,13 +3039,35 @@
         >
           ◨
         </button>
-        <button class="btn btn-icon" id="back-btn" title="Back">←</button>
-        <button class="btn btn-icon" id="forward-btn" title="Forward">→</button>
-        <button class="btn btn-icon" id="reload-btn" title="Reload">↻</button>
+        <button
+          class="btn btn-icon"
+          id="back-btn"
+          title="Back"
+          data-i18n-title="toolbar.back"
+        >
+          ←
+        </button>
+        <button
+          class="btn btn-icon"
+          id="forward-btn"
+          title="Forward"
+          data-i18n-title="toolbar.forward"
+        >
+          →
+        </button>
+        <button
+          class="btn btn-icon"
+          id="reload-btn"
+          title="Reload"
+          data-i18n-title="toolbar.reload"
+        >
+          ↻
+        </button>
         <input
           type="text"
           id="url-input"
           placeholder="Enter URL or search..."
+          data-i18n-placeholder="toolbar.urlPlaceholder"
           spellcheck="false"
         />
         <button
@@ -2253,29 +3075,29 @@
           id="summarize-btn"
           title="Summarize Page"
         >
-          📄 Summarize
+          <span data-i18n="toolbar.summarize">📄 Summarize</span>
         </button>
         <button
           class="btn btn-secondary"
           id="context-extract-btn"
           title="Extract Context"
         >
-          🔍 Extract
+          <span data-i18n="toolbar.extract">🔍 Extract</span>
         </button>
         <button
           class="btn btn-secondary"
           id="bookmark-btn"
           title="Bookmark Current Page"
         >
-          ⭐ Bookmark
+          <span data-i18n="toolbar.bookmark">⭐ Bookmark</span>
         </button>
         <div class="toolbar-spacer"></div>
         <!-- Global Interrupt Button (in toolbar) -->
         <button id="interrupt-button" class="btn btn-danger">
-          ⛔ INTERRUPT
+          <span data-i18n="toolbar.interrupt">⛔ INTERRUPT</span>
         </button>
         <label class="checkbox-row">
-          <span>Agent Mode</span>
+          <span data-i18n="toolbar.agentMode">Agent Mode</span>
           <label class="toggle-switch">
             <input type="checkbox" id="agent-mode-toggle" />
             <span class="toggle-slider"></span>
@@ -2286,7 +3108,10 @@
           id="auto-approve-container"
           style="display: none"
         >
-          <span title="Let AI execute actions without asking for confirmation"
+          <span
+            title="Let AI execute actions without asking for confirmation"
+            data-i18n="toolbar.autoApprove"
+            data-i18n-title="toolbar.autoApproveTitle"
             >Auto-Approve</span
           >
           <label class="toggle-switch">
@@ -2294,6 +3119,17 @@
             <span class="toggle-slider"></span>
           </label>
         </label>
+        <button
+          class="btn btn-icon"
+          id="help-btn"
+          type="button"
+          title="Help and keyboard shortcuts"
+          aria-label="Help and keyboard shortcuts"
+          data-i18n-title="toolbar.helpTitle"
+          data-i18n-aria-label="toolbar.helpTitle"
+        >
+          ?
+        </button>
       </div>
 
       <!-- Browser Tab Strip (WebContentsView tabs render below this at y=96) -->
@@ -2321,13 +3157,39 @@
             title="Drag to resize sidebar (double-click to reset)"
           ></div>
 
+          <!-- Slice 7: update banner (shown when a newer release exists) -->
+          <div id="update-banner" style="display: none">
+            <button
+              type="button"
+              id="update-banner-link"
+              class="update-banner-link"
+            ></button>
+            <button
+              type="button"
+              id="update-banner-dismiss"
+              class="update-banner-dismiss"
+              title="Dismiss"
+              aria-label="Dismiss"
+              data-i18n-title="update.dismiss"
+              data-i18n-aria-label="update.dismiss"
+            >
+              ×
+            </button>
+          </div>
+
           <!-- Sidebar Tabs -->
           <div id="sidebar-tabs">
-            <button class="tab-button active" data-tab="chat">💬 Chat</button>
-            <button class="tab-button" data-tab="settings">⚙️ Settings</button>
-            <button class="tab-button" data-tab="tools">🛠️ Tools</button>
+            <button class="tab-button active" data-tab="chat">
+              <span data-i18n="tab.chat">💬 Chat</span>
+            </button>
+            <button class="tab-button" data-tab="settings">
+              <span data-i18n="tab.settings">⚙️ Settings</span>
+            </button>
+            <button class="tab-button" data-tab="tools">
+              <span data-i18n="tab.tools">🛠️ Tools</span>
+            </button>
             <button class="tab-button" data-tab="bookmarks">
-              ⭐ Bookmarks
+              <span data-i18n="tab.bookmarks">⭐ Bookmarks</span>
             </button>
             <div class="spacer"></div>
             <button
@@ -2335,6 +3197,7 @@
               id="theme-toggle"
               type="button"
               title="Cycle theme"
+              data-i18n-title="toolbar.theme"
             >
               🌙
             </button>
@@ -2348,16 +3211,18 @@
                 id="chat-new-btn"
                 type="button"
                 title="Start a new conversation"
+                data-i18n-title="chat.newTitle"
               >
-                New
+                <span data-i18n="chat.new">New</span>
               </button>
               <button
                 class="btn btn-secondary chat-header-btn"
                 id="chat-history-btn"
                 type="button"
                 title="Saved conversations"
+                data-i18n-title="chat.historyTitle"
               >
-                History
+                <span data-i18n="chat.history">History</span>
               </button>
               <div class="spacer"></div>
               <button
@@ -2365,32 +3230,38 @@
                 id="activity-btn"
                 type="button"
                 title="Activity log"
+                data-i18n-title="chat.activityTitle"
               >
-                Activity
+                <span data-i18n="chat.activity">Activity</span>
               </button>
             </div>
             <div id="history-panel" style="display: none"></div>
             <div id="chat-messages"></div>
             <div id="chat-input-container">
+              <!-- Slice 7: prompt chips for an empty chat -->
+              <div id="prompt-chips"></div>
               <div class="chat-options-row">
                 <label class="checkbox-label">
                   <input type="checkbox" id="use-context-checkbox" checked />
-                  Use page context
+                  <span data-i18n="chat.useContext">Use page context</span>
                 </label>
                 <label class="checkbox-label">
                   <input type="checkbox" id="use-selection-checkbox" />
-                  Use selected text
+                  <span data-i18n="chat.useSelection">Use selected text</span>
                 </label>
               </div>
               <textarea
                 id="chat-input"
                 rows="3"
                 placeholder="Ask AI about this page or anything else..."
+                data-i18n-placeholder="chat.inputPlaceholder"
               ></textarea>
               <div class="chat-send-row">
-                <button class="btn btn-primary" id="send-btn">Send</button>
+                <button class="btn btn-primary" id="send-btn">
+                  <span data-i18n="chat.send">Send</span>
+                </button>
                 <button class="btn btn-secondary" id="clear-chat-btn">
-                  Clear
+                  <span data-i18n="chat.clear">Clear</span>
                 </button>
               </div>
             </div>
@@ -2399,19 +3270,33 @@
           <!-- Settings Tab -->
           <div id="settings-tab" class="tab-content" style="display: none">
             <div id="settings-panel">
-              <h3 class="panel-title">Settings</h3>
+              <h3 class="panel-title" data-i18n="settings.title">Settings</h3>
 
               <!-- Appearance card (slice 6) -->
               <section class="settings-card" id="appearance-card">
-                <h4 class="settings-card-title">Appearance</h4>
+                <h4 class="settings-card-title" data-i18n="settings.appearance">
+                  Appearance
+                </h4>
                 <div class="setting-group">
-                  <label class="setting-label" for="theme-select">Theme</label>
+                  <label class="setting-label" for="theme-select" data-i18n="settings.theme"
+                    >Theme</label
+                  >
                   <select class="setting-input" id="theme-select">
                     <option value="midnight">Midnight — deep navy</option>
                     <option value="aurora">Aurora — indigo glow</option>
                     <option value="daylight">Daylight — clean light</option>
                     <option value="solar">Solar — warm sepia</option>
                     <option value="amoled">AMOLED — pure black</option>
+                  </select>
+                </div>
+                <!-- Slice 7: EN/PT language -->
+                <div class="setting-group">
+                  <label class="setting-label" for="lang-select" data-i18n="settings.language"
+                    >Language</label
+                  >
+                  <select class="setting-input" id="lang-select">
+                    <option value="en" data-i18n="language.en">English</option>
+                    <option value="pt" data-i18n="language.pt">Português</option>
                   </select>
                 </div>
                 <div class="theme-preview" id="theme-preview" aria-hidden="true">
@@ -2423,7 +3308,7 @@
                   <span class="swatch swatch-success"></span>
                   <span class="swatch swatch-chip">Aa</span>
                 </div>
-                <small class="setting-hint"
+                <small class="setting-hint" data-i18n="settings.appearanceHint"
                   >Colors apply instantly and are remembered on this
                   machine.</small
                 >
@@ -2431,16 +3316,24 @@
 
               <!-- AI Provider card -->
               <section class="settings-card" id="provider-card">
-                <h4 class="settings-card-title">AI Provider</h4>
+                <h4 class="settings-card-title" data-i18n="settings.provider">
+                  AI Provider
+                </h4>
 
                 <div class="setting-group">
                   <label class="setting-label" for="ai-provider"
-                    >AI Provider</label
+                    ><span data-i18n="settings.provider">AI Provider</span></label
                   >
                   <select class="setting-input" id="ai-provider">
-                    <option value="lmstudio">LM Studio (Local)</option>
-                    <option value="anthropic">Anthropic (Claude)</option>
-                    <option value="hermes">Hermes (gateway)</option>
+                    <option value="lmstudio" data-i18n="provider.lmstudio">
+                      LM Studio (Local)
+                    </option>
+                    <option value="anthropic" data-i18n="provider.anthropic">
+                      Anthropic (Claude)
+                    </option>
+                    <option value="hermes" data-i18n="provider.hermes">
+                      Hermes (gateway)
+                    </option>
                   </select>
                 </div>
 
@@ -2448,7 +3341,7 @@
                 <div id="lmstudio-settings">
                   <div class="setting-group">
                     <label class="setting-label" for="api-endpoint"
-                      >API Endpoint</label
+                      ><span data-i18n="settings.endpoint">API Endpoint</span></label
                     >
                     <input
                       type="text"
@@ -2460,7 +3353,7 @@
 
                   <div class="setting-group">
                     <label class="setting-label" for="model-name"
-                      >Model Name</label
+                      ><span data-i18n="settings.modelName">Model Name</span></label
                     >
                     <input
                       type="text"
@@ -2468,6 +3361,7 @@
                       id="model-name"
                       value="local-model"
                       placeholder="e.g., llama-2-7b, mistral-7b"
+                      data-i18n-placeholder="settings.modelPlaceholder"
                     />
                   </div>
                 </div>
@@ -2476,7 +3370,7 @@
                 <div id="anthropic-settings" style="display: none">
                   <div class="setting-group">
                     <label class="setting-label" for="anthropic-api-key"
-                      >API Key</label
+                      ><span data-i18n="settings.apiKey">API Key</span></label
                     >
                     <input
                       type="password"
@@ -2484,14 +3378,14 @@
                       id="anthropic-api-key"
                       placeholder="sk-ant-..."
                     />
-                    <small class="setting-hint"
+                    <small class="setting-hint" data-i18n="settings.anthropicHint"
                       >Get your API key from console.anthropic.com</small
                     >
                   </div>
 
                   <div class="setting-group">
                     <label class="setting-label" for="anthropic-model"
-                      >Model</label
+                      ><span data-i18n="settings.model">Model</span></label
                     >
                     <select class="setting-input" id="anthropic-model">
                       <option value="claude-3-5-sonnet-20241022">
@@ -2510,7 +3404,9 @@
                 <div class="setting-row">
                   <div class="setting-group">
                     <label class="setting-label" for="temperature"
-                      >Temperature (0-1)</label
+                      ><span data-i18n="settings.temperature"
+                        >Temperature (0-1)</span
+                      ></label
                     >
                     <input
                       type="number"
@@ -2525,7 +3421,7 @@
 
                   <div class="setting-group">
                     <label class="setting-label" for="max-tokens"
-                      >Max Tokens</label
+                      ><span data-i18n="settings.maxTokens">Max Tokens</span></label
                     >
                     <input
                       type="number"
@@ -2538,9 +3434,22 @@
                   </div>
                 </div>
 
-                <button class="btn btn-primary" id="test-connection-btn">
-                  Test Connection
-                </button>
+                <div class="hermes-actions">
+                  <button class="btn btn-primary" id="test-connection-btn">
+                    <span data-i18n="settings.testConnection"
+                      >Test Connection</span
+                    >
+                  </button>
+                  <!-- Slice 7: reopen the onboarding wizard (prefilled) -->
+                  <button
+                    class="btn btn-secondary"
+                    id="run-setup-btn"
+                    type="button"
+                    data-i18n="settings.runSetup"
+                  >
+                    Run setup again
+                  </button>
+                </div>
 
                 <div
                   id="connection-status"
@@ -2555,11 +3464,13 @@
                 id="hermes-settings"
                 style="display: none"
               >
-                <h4 class="settings-card-title">Hermes</h4>
+                <h4 class="settings-card-title" data-i18n="settings.hermes">
+                  Hermes
+                </h4>
 
                 <div class="setting-group">
                   <label class="setting-label" for="hermes-base-url"
-                    >Base URL</label
+                    ><span data-i18n="settings.baseUrl">Base URL</span></label
                   >
                   <input
                     type="text"
@@ -2570,7 +3481,9 @@
                 </div>
 
                 <div class="setting-group">
-                  <label class="setting-label" for="hermes-model">Model</label>
+                  <label class="setting-label" for="hermes-model"
+                    ><span data-i18n="settings.model">Model</span></label
+                  >
                   <input
                     type="text"
                     class="setting-input"
@@ -2581,7 +3494,7 @@
 
                 <div class="setting-group">
                   <label class="setting-label" for="hermes-profile"
-                    >Profile</label
+                    ><span data-i18n="settings.profile">Profile</span></label
                   >
                   <input
                     type="text"
@@ -2593,7 +3506,7 @@
 
                 <div class="setting-group">
                   <label class="setting-label" for="hermes-api-key"
-                    >API Key</label
+                    ><span data-i18n="settings.apiKey">API Key</span></label
                   >
                   <input
                     type="password"
@@ -2601,16 +3514,30 @@
                     id="hermes-api-key"
                     placeholder="saved on this machine"
                   />
-                  <small class="setting-hint"
+                  <small class="setting-hint" data-i18n="settings.hermesKeyHint"
                     >Saved by the app in its user-data folder, never in this
                     window. Leave the field empty to clear the key.</small
                   >
                 </div>
+
+                <!-- Slice 7: minimal "pong" round-trip against the gateway -->
+                <div class="hermes-actions">
+                  <button
+                    class="btn btn-secondary"
+                    id="hermes-connect-btn"
+                    type="button"
+                  >
+                    <span data-i18n="ob.testConnection">Test connection</span>
+                  </button>
+                </div>
+                <div id="hermes-connect-result"></div>
               </section>
 
               <!-- Remote control card (slice 5) -->
               <section class="settings-card" id="remote-control-card">
-                <h4 class="settings-card-title">Remote control</h4>
+                <h4 class="settings-card-title" data-i18n="settings.remote">
+                  Remote control
+                </h4>
                 <div id="rc-status">Checking status…</div>
                 <div class="rc-actions">
                   <button
@@ -2657,15 +3584,79 @@
 
               <!-- Browser card -->
               <section class="settings-card" id="browser-card">
-                <h4 class="settings-card-title">Browser</h4>
+                <h4 class="settings-card-title" data-i18n="settings.browser">
+                  Browser
+                </h4>
                 <div class="setting-group">
                   <label class="checkbox-label" for="ad-blocker-toggle">
                     <input type="checkbox" id="ad-blocker-toggle" checked />
-                    <span>Enable Ad Blocker</span>
+                    <span data-i18n="settings.adBlock">Enable Ad Blocker</span>
                   </label>
-                  <small class="setting-hint"
+                  <small class="setting-hint" data-i18n="settings.agentCardHint"
                     >Blocks common ads and trackers</small
                   >
+                </div>
+                <!-- Slice 7: memory saver (tab sleeping) -->
+                <div class="setting-group">
+                  <label
+                    class="setting-label"
+                    for="tab-sleep-select"
+                    data-i18n="settings.tabSleep"
+                    >Sleep inactive tabs after</label
+                  >
+                  <select class="setting-input" id="tab-sleep-select">
+                    <option value="0" data-i18n="settings.sleepOff">Off</option>
+                    <option value="15" data-i18n="settings.sleep15">
+                      15 minutes
+                    </option>
+                    <option value="30" data-i18n="settings.sleep30">
+                      30 minutes
+                    </option>
+                    <option value="60" data-i18n="settings.sleep60">
+                      60 minutes
+                    </option>
+                  </select>
+                </div>
+              </section>
+
+              <!-- Slice 7: Privacy card (clear browsing data + downloads) -->
+              <section class="settings-card" id="privacy-card">
+                <h4 class="settings-card-title" data-i18n="settings.privacy">
+                  Privacy
+                </h4>
+                <div class="setting-group">
+                  <div class="privacy-actions">
+                    <button
+                      class="btn btn-secondary"
+                      id="clear-browsing-data-btn"
+                      type="button"
+                      data-i18n="settings.clearData"
+                    >
+                      Clear browsing data
+                    </button>
+                  </div>
+                  <small class="setting-hint" data-i18n="settings.clearDataHint"
+                    >Cookies, site storage and cache — you will be signed out of
+                    sites.</small
+                  >
+                </div>
+                <div class="setting-group">
+                  <div class="privacy-actions">
+                    <span class="setting-label" data-i18n="settings.downloads"
+                      >Downloads</span
+                    >
+                    <button
+                      class="btn btn-secondary"
+                      id="downloads-clear-btn"
+                      type="button"
+                      data-i18n="settings.downloadsClear"
+                    >
+                      Clear list
+                    </button>
+                  </div>
+                  <div id="downloads-list">
+                    <div class="downloads-empty">No downloads yet.</div>
+                  </div>
                 </div>
               </section>
             </div>
@@ -2732,10 +3723,16 @@
         <h3 id="prompt-modal-title" class="modal-title">Input</h3>
         <textarea id="prompt-modal-input" rows="6"></textarea>
         <div class="modal-actions">
-          <button class="btn btn-secondary" id="prompt-modal-cancel">
+          <button
+            class="btn btn-secondary"
+            id="prompt-modal-cancel"
+            data-i18n="common.cancel"
+          >
             Cancel
           </button>
-          <button class="btn btn-primary" id="prompt-modal-ok">OK</button>
+          <button class="btn btn-primary" id="prompt-modal-ok" data-i18n="common.ok">
+            OK
+          </button>
         </div>
       </div>
     </div>
@@ -2743,15 +3740,18 @@
     <!-- Activity log modal (audit tail, read-only) -->
     <div id="activity-panel" style="display: none">
       <div class="modal-card">
-        <h3 class="modal-title">Activity log</h3>
+        <h3 class="modal-title" data-i18n="activity.title">Activity log</h3>
         <div id="activity-log"></div>
-        <h4 class="section-title">Allowed actions</h4>
+        <h4 class="section-title" data-i18n="activity.allowed">
+          Allowed actions
+        </h4>
         <div id="activity-rules"></div>
         <div class="modal-actions">
           <button
             class="btn btn-secondary"
             id="activity-refresh-btn"
             type="button"
+            data-i18n="activity.refresh"
           >
             Refresh
           </button>
@@ -2759,9 +3759,409 @@
             class="btn btn-secondary"
             id="activity-close-btn"
             type="button"
+            data-i18n="common.close"
           >
             Close
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Slice 7: Help & shortcuts modal (toolbar ? button or the ? key) -->
+    <div
+      id="help-modal"
+      style="display: none"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="help-title"
+    >
+      <div class="modal-card">
+        <h3 class="modal-title" id="help-title" data-i18n="help.title">
+          Help &amp; shortcuts
+        </h3>
+        <div class="help-section">
+          <h4 class="help-section-title" data-i18n="help.shortcuts">
+            Keyboard shortcuts
+          </h4>
+          <table class="help-table">
+            <tbody>
+              <tr>
+                <td><span class="help-key">Ctrl/Cmd + T</span></td>
+                <td data-i18n="help.key.newTab">New tab</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">Ctrl/Cmd + W</span></td>
+                <td data-i18n="help.key.closeTab">Close tab</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">Ctrl/Cmd + Shift + T</span></td>
+                <td data-i18n="help.key.reopenTab">Reopen closed tab</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">Ctrl/Cmd + L</span></td>
+                <td data-i18n="help.key.urlBar">Focus the address bar</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">Ctrl/Cmd + R</span></td>
+                <td data-i18n="help.key.reload">Reload the page</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">Esc</span></td>
+                <td data-i18n="help.key.stop">Stop the current request</td>
+              </tr>
+              <tr>
+                <td><span class="help-key">?</span></td>
+                <td data-i18n="help.key.help">Open this help</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="help-section">
+          <h4 class="help-section-title" data-i18n="help.agent">Agent mode</h4>
+          <p class="help-body" data-i18n="help.agentBody">
+            With Agent mode on, the AI can act on your browser tab: navigate,
+            click, type and run page scripts. Each step arrives as a structured
+            action the app runs for you — and you can stop it at any time with
+            the Interrupt button or Esc.
+          </p>
+        </div>
+        <div class="help-section">
+          <h4 class="help-section-title" data-i18n="help.permissions">
+            Permission tiers
+          </h4>
+          <ul class="help-list">
+            <li data-i18n="help.permRead">
+              Read-only — reading the page and snapshotting change nothing.
+            </li>
+            <li data-i18n="help.permAsk">
+              Asks approval — actions that change the page (click, type,
+              navigate…) ask first, and you can allow them for the current site.
+            </li>
+            <li data-i18n="help.permAlways">
+              Always asks — scripts, file uploads and shell commands always need
+              your approval.
+            </li>
+          </ul>
+        </div>
+        <div class="help-section">
+          <h4 class="help-section-title" data-i18n="help.data">
+            Where your data lives
+          </h4>
+          <p class="help-body" data-i18n="help.dataBody">
+            Settings, theme, language, sidebar width and bookmarks live in this
+            window's localStorage. Conversations are saved locally by the app,
+            and the audit log of every tool action is in the Activity panel.
+          </p>
+        </div>
+        <div class="modal-actions">
+          <button
+            class="btn btn-secondary"
+            id="help-close-btn"
+            type="button"
+            data-i18n="help.close"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Slice 7: first-run onboarding wizard (re-openable from Settings) -->
+    <div
+      id="onboarding-overlay"
+      style="display: none"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ob-title-1"
+    >
+      <div class="modal-card onboarding-card">
+        <div class="ob-dots" id="ob-dots" aria-hidden="true">
+          <span class="ob-dot active"></span>
+          <span class="ob-dot"></span>
+          <span class="ob-dot"></span>
+        </div>
+
+        <!-- Step 1: welcome + theme picker -->
+        <div class="ob-step" id="ob-step-1">
+          <h3 class="modal-title" id="ob-title-1" data-i18n="ob.welcomeTitle">
+            Welcome to AI Browser
+          </h3>
+          <p class="ob-lead" data-i18n="ob.welcomeLead">
+            A private browser with AI in the sidebar.
+          </p>
+          <ul class="ob-feature-list">
+            <li>
+              <span class="ob-feature-title" data-i18n="ob.f1Title"
+                >💬 Chat with the page</span
+              >
+              <span class="ob-feature-body" data-i18n="ob.f1Body"
+                >Ask about what you're reading — the page is sent with your
+                question.</span
+              >
+            </li>
+            <li>
+              <span class="ob-feature-title" data-i18n="ob.f2Title"
+                >🤖 Agent mode</span
+              >
+              <span class="ob-feature-body" data-i18n="ob.f2Body"
+                >Let the AI click, type and navigate for you, with your
+                approval.</span
+              >
+            </li>
+            <li>
+              <span class="ob-feature-title" data-i18n="ob.f3Title"
+                >🧠 Hermes gateway</span
+              >
+              <span class="ob-feature-body" data-i18n="ob.f3Body"
+                >Stream answers and watch a live timeline of the tools it
+                uses.</span
+              >
+            </li>
+          </ul>
+          <div class="setting-group">
+            <label class="setting-label" for="ob-theme" data-i18n="settings.theme"
+              >Theme</label
+            >
+            <select class="setting-input" id="ob-theme">
+              <option value="midnight">Midnight — deep navy</option>
+              <option value="aurora">Aurora — indigo glow</option>
+              <option value="daylight">Daylight — clean light</option>
+              <option value="solar">Solar — warm sepia</option>
+              <option value="amoled">AMOLED — pure black</option>
+            </select>
+          </div>
+          <div class="modal-actions">
+            <button
+              class="btn btn-secondary ob-skip-link"
+              id="ob-skip-btn"
+              type="button"
+              data-i18n="ob.skip"
+            >
+              Skip setup
+            </button>
+            <button
+              class="btn btn-primary"
+              id="ob-next-1"
+              type="button"
+              data-i18n="ob.next"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 2: provider cards + per-provider fields -->
+        <div class="ob-step" id="ob-step-2" style="display: none">
+          <h3 class="modal-title" data-i18n="ob.providerTitle">
+            Choose your AI provider
+          </h3>
+          <div id="ob-provider-cards" class="ob-provider-cards">
+            <button
+              type="button"
+              class="ob-provider-card"
+              data-provider="lmstudio"
+              aria-pressed="false"
+            >
+              <strong data-i18n="ob.lmstudio">LM Studio</strong>
+              <small data-i18n="ob.lmstudioDesc"
+                >Runs on this computer. No account, no cloud.</small
+              >
+            </button>
+            <button
+              type="button"
+              class="ob-provider-card"
+              data-provider="anthropic"
+              aria-pressed="false"
+            >
+              <strong data-i18n="ob.anthropic">Anthropic</strong>
+              <small data-i18n="ob.anthropicDesc"
+                >Claude models with your own API key.</small
+              >
+            </button>
+            <button
+              type="button"
+              class="ob-provider-card"
+              data-provider="hermes"
+              aria-pressed="false"
+            >
+              <strong data-i18n="ob.hermes">Hermes</strong>
+              <small data-i18n="ob.hermesDesc"
+                >A Hermes gateway: streaming answers and live tool calls.</small
+              >
+            </button>
+          </div>
+
+          <!-- LM Studio: auto-detect + endpoint + model -->
+          <div id="ob-lmstudio" class="ob-provider-panel">
+            <button
+              class="btn btn-secondary"
+              id="ob-lmstudio-detect"
+              type="button"
+              data-i18n="ob.detect"
+            >
+              Detect LM Studio
+            </button>
+            <div id="ob-lmstudio-status"></div>
+            <div
+              class="setting-group"
+              id="ob-lmstudio-model-group"
+              style="display: none"
+            >
+              <label
+                class="setting-label"
+                for="ob-lmstudio-model"
+                data-i18n="settings.model"
+                >Model</label
+              >
+              <select class="setting-input" id="ob-lmstudio-model"></select>
+            </div>
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-lmstudio-url"
+                data-i18n="ob.endpoint"
+                >API endpoint</label
+              >
+              <input
+                type="text"
+                class="setting-input"
+                id="ob-lmstudio-url"
+                value="http://127.0.0.1:1234/v1/chat/completions"
+              />
+            </div>
+          </div>
+
+          <!-- Anthropic: key + model -->
+          <div id="ob-anthropic" class="ob-provider-panel">
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-anthropic-key"
+                data-i18n="settings.apiKey"
+                >API Key</label
+              >
+              <input
+                type="password"
+                class="setting-input"
+                id="ob-anthropic-key"
+                placeholder="sk-ant-..."
+              />
+            </div>
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-anthropic-model"
+                data-i18n="settings.model"
+                >Model</label
+              >
+              <input
+                type="text"
+                class="setting-input"
+                id="ob-anthropic-model"
+                value="claude-3-5-sonnet-20241022"
+              />
+            </div>
+          </div>
+
+          <!-- Hermes: base URL + key + profile + connect test -->
+          <div id="ob-hermes" class="ob-provider-panel">
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-hermes-url"
+                data-i18n="settings.baseUrl"
+                >Base URL</label
+              >
+              <input
+                type="text"
+                class="setting-input"
+                id="ob-hermes-url"
+                value="http://127.0.0.1:8642/v1"
+              />
+            </div>
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-hermes-key"
+                data-i18n="settings.apiKey"
+                >API Key</label
+              >
+              <input
+                type="password"
+                class="setting-input"
+                id="ob-hermes-key"
+                placeholder="optional — stored in app data"
+              />
+            </div>
+            <div class="setting-group">
+              <label
+                class="setting-label"
+                for="ob-hermes-profile"
+                data-i18n="settings.profile"
+                >Profile</label
+              >
+              <input
+                type="text"
+                class="setting-input"
+                id="ob-hermes-profile"
+                placeholder="default agent if empty"
+              />
+            </div>
+            <button
+              class="btn btn-secondary"
+              id="ob-hermes-test"
+              type="button"
+              data-i18n="ob.testConnection"
+            >
+              Test connection
+            </button>
+            <div id="ob-hermes-result"></div>
+          </div>
+
+          <div class="modal-actions">
+            <button
+              class="btn btn-secondary"
+              id="ob-back-2"
+              type="button"
+              data-i18n="ob.back"
+            >
+              Back
+            </button>
+            <button
+              class="btn btn-primary"
+              id="ob-next-2"
+              type="button"
+              data-i18n="ob.next"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+
+        <!-- Step 3: summary + finish -->
+        <div class="ob-step" id="ob-step-3" style="display: none">
+          <h3 class="modal-title" data-i18n="ob.finishTitle">
+            You're all set
+          </h3>
+          <div id="ob-summary" class="ob-summary"></div>
+          <div class="modal-actions">
+            <button
+              class="btn btn-secondary"
+              id="ob-back-3"
+              type="button"
+              data-i18n="ob.back"
+            >
+              Back
+            </button>
+            <button
+              class="btn btn-primary"
+              id="ob-finish-btn"
+              type="button"
+              data-i18n="ob.finish"
+            >
+              Start browsing
+            </button>
+          </div>
         </div>
       </div>
     </div>

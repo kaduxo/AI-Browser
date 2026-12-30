@@ -51,6 +51,8 @@ interface TabInfo {
   url: string;
   active: boolean;
   favicon?: string | null;
+  // Slice 7: memory-saver marker (main marks frozen tabs)
+  sleeping?: boolean;
 }
 
 interface TabsPayload {
@@ -162,6 +164,9 @@ interface HermesStreamAPI {
   chat: (args: HermesChatArgs) => Promise<HermesChatResult>;
   chatStream: (args: HermesChatArgs & { requestId: string }) => Promise<HermesChatResult>;
   onChunk: (callback: (data: HermesChunkPayload) => void) => void;
+  // Slice 7: live tool-call timeline + reasoning deltas (optional: preload may lag)
+  onToolEvent?: (callback: (data: HermesToolEventPayload) => void) => unknown;
+  onReasoning?: (callback: (data: HermesReasoningPayload) => void) => unknown;
   abort: (requestId?: string) => Promise<unknown>;
 }
 
@@ -222,6 +227,791 @@ interface PermissionRule {
 interface PermissionsAPI {
   list: () => Promise<{ rules: PermissionRule[] }>;
   revoke: (key: string) => Promise<{ ok: boolean }>;
+}
+
+// =====================================================================
+// Slice 7: friendly UI bridges + payload types. Every slice-7 preload
+// function is resolved through unknown (preload.ts may lag behind), and the
+// renderer never throws when a bridge is missing.
+// =====================================================================
+
+interface HermesToolEventPayload {
+  requestId: string;
+  tool?: string;
+  emoji?: string;
+  label?: string;
+  toolCallId?: string;
+  status?: string;
+}
+
+interface HermesReasoningPayload {
+  requestId: string;
+  delta: string;
+}
+
+interface LmStudioDetectResult {
+  reachable: boolean;
+  models: string[];
+  error?: string;
+  /** Which of the candidate base URLs answered (main may include it). */
+  baseUrl?: string;
+}
+
+interface HermesConnectArgs {
+  baseUrl: string;
+  apiKey?: string;
+  profile?: string;
+  model?: string;
+}
+
+interface HermesConnectError {
+  code?: string;
+  message?: string;
+  hint?: string;
+}
+
+interface HermesConnectResult {
+  ok: boolean;
+  latencyMs?: number;
+  reply?: string;
+  error?: HermesConnectError;
+}
+
+interface UpdateCheckResult {
+  current?: string;
+  latest?: string;
+  url?: string;
+  available?: boolean;
+  error?: string;
+}
+
+interface DownloadRecord {
+  id: string;
+  filename: string;
+  url?: string;
+  totalBytes?: number;
+  receivedBytes?: number;
+  state?: string;
+  path?: string;
+  startedAt?: number;
+}
+
+interface AgentActivityRow {
+  el: HTMLElement;
+  labelEl: HTMLElement;
+  statusEl: HTMLElement;
+  emoji: string;
+  label: string;
+  done: boolean;
+}
+
+interface ToolCallSummary {
+  emoji: string;
+  label: string;
+  done: boolean;
+}
+
+interface TurnExtras {
+  reasoning?: string;
+  tools?: ToolCallSummary[];
+}
+
+type AnyFunction = (...args: unknown[]) => unknown;
+
+function electronApiRoot(): Record<string, unknown> | null {
+  const api = (window as unknown as { electronAPI?: unknown }).electronAPI;
+  return api && typeof api === "object" ? (api as Record<string, unknown>) : null;
+}
+
+/**
+ * Locate a preload bridge function under any candidate name, either at the
+ * root of window.electronAPI or inside a candidate namespace object. Returns
+ * null when preload has not exposed it (callers degrade gracefully).
+ */
+function findBridgeFunction(
+  names: string[],
+  namespaces: string[] = []
+): AnyFunction | null {
+  const root = electronApiRoot();
+  if (!root) return null;
+  for (const name of names) {
+    const candidate = root[name];
+    if (typeof candidate === "function") {
+      return (candidate as AnyFunction).bind(root);
+    }
+  }
+  for (const ns of namespaces) {
+    const group = root[ns];
+    if (!group || typeof group !== "object") continue;
+    const record = group as Record<string, unknown>;
+    for (const name of names) {
+      const candidate = record[name];
+      if (typeof candidate === "function") {
+        return (candidate as AnyFunction).bind(group);
+      }
+    }
+  }
+  return null;
+}
+
+async function callBridge<T>(
+  names: string[],
+  namespaces: string[],
+  ...args: unknown[]
+): Promise<T | null> {
+  const fn = findBridgeFunction(names, namespaces);
+  if (!fn) return null;
+  try {
+    const result = await (fn(...args) as Promise<T> | T);
+    return (result as T) ?? null;
+  } catch (error) {
+    console.error(`[Bridge] ${names[0]} failed:`, error);
+    return null;
+  }
+}
+
+function bridgeLmStudioDetect(): Promise<LmStudioDetectResult | null> {
+  return callBridge<LmStudioDetectResult>(
+    ["lmstudioDetect", "lmStudioDetect", "lmstudio-detect", "detectLmStudio"],
+    ["lmstudio", "hermes", "app", "system", "onboarding"]
+  );
+}
+
+function bridgeHermesConnectTest(
+  args: HermesConnectArgs
+): Promise<HermesConnectResult | null> {
+  return callBridge<HermesConnectResult>(
+    ["hermesConnectTest", "hermes-connect-test", "connectTest", "hermesConnect"],
+    ["hermes", "app", "system"],
+    args
+  );
+}
+
+/**
+ * Open an https URL in the user's real browser. Uses the open-external bridge
+ * when present; falls back to a new window. Never opens non-https URLs.
+ */
+function bridgeOpenExternal(url: string): void {
+  const safe = (url || "").trim();
+  if (!/^https:\/\//i.test(safe)) return;
+  const fn = findBridgeFunction(
+    ["openExternal", "open-external", "openUrl"],
+    ["shell", "app", "system", "navigation"]
+  );
+  if (fn) {
+    try {
+      const pending = fn(safe);
+      if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+        (pending as Promise<unknown>).catch((error: unknown) =>
+          console.error("[Bridge] open-external failed:", error)
+        );
+      }
+      return;
+    } catch (error) {
+      console.error("[Bridge] open-external failed:", error);
+    }
+  }
+  window.open(safe, "_blank", "noopener,noreferrer");
+}
+
+function bridgeUpdateCheck(): Promise<UpdateCheckResult | null> {
+  return callBridge<UpdateCheckResult>(
+    ["updateCheck", "update-check", "checkForUpdates"],
+    ["app", "system", "updates"]
+  );
+}
+
+function bridgeClearBrowsingData(
+  what: "cookies" | "cache" | "all"
+): Promise<{ ok?: boolean } | null> {
+  return callBridge<{ ok?: boolean }>(
+    ["clearBrowsingData", "clear-browsing-data"],
+    ["privacy", "browser", "app", "session"],
+    what
+  );
+}
+
+function bridgeTabSleepSet(minutes: number): Promise<unknown> {
+  return callBridge<unknown>(
+    ["set", "tabSleepSet", "tab-sleep-set", "setTabSleep"],
+    ["tabSleep", "tabs", "browser", "app", "settings"],
+    { minutes }
+  );
+}
+
+function bridgeTabSleepGet(): Promise<{ minutes?: number } | null> {
+  return callBridge<{ minutes?: number }>(
+    ["get", "tabSleepGet", "tab-sleep-get", "getTabSleep"],
+    ["tabSleep", "tabs", "browser", "app", "settings"]
+  );
+}
+
+function normalizeDownloadRecords(payload: unknown): DownloadRecord[] {
+  let list: unknown = payload;
+  if (payload && !Array.isArray(payload) && typeof payload === "object") {
+    list = (payload as { downloads?: unknown }).downloads;
+  }
+  if (!Array.isArray(list)) return [];
+  const records: DownloadRecord[] = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.id !== "string" || !record.id) continue;
+    records.push({
+      id: record.id,
+      filename:
+        typeof record.filename === "string" && record.filename
+          ? record.filename
+          : "download",
+      url: typeof record.url === "string" ? record.url : undefined,
+      totalBytes:
+        typeof record.totalBytes === "number" ? record.totalBytes : undefined,
+      receivedBytes:
+        typeof record.receivedBytes === "number"
+          ? record.receivedBytes
+          : undefined,
+      state:
+        typeof record.state === "string" ? record.state : undefined,
+      path: typeof record.path === "string" ? record.path : undefined,
+      startedAt:
+        typeof record.startedAt === "number" ? record.startedAt : undefined,
+    });
+  }
+  return records;
+}
+
+function bridgeDownloadsList(): Promise<DownloadRecord[] | null> {
+  const fn = findBridgeFunction(
+    ["list", "downloadsList", "downloads-list"],
+    ["downloads", "downloadsAPI", "downloadsApi"]
+  );
+  if (!fn) return Promise.resolve(null);
+  try {
+    const result = fn();
+    return Promise.resolve(result)
+      .then((payload) => normalizeDownloadRecords(payload))
+      .catch((error: unknown) => {
+        console.error("[Bridge] downloads-list failed:", error);
+        return [] as DownloadRecord[];
+      });
+  } catch (error) {
+    console.error("[Bridge] downloads-list failed:", error);
+    return Promise.resolve(null);
+  }
+}
+
+function bridgeDownloadAction(
+  names: string[],
+  id: string
+): void {
+  const fn = findBridgeFunction(names, ["downloads", "downloadsAPI", "downloadsApi"]);
+  if (!fn) return;
+  try {
+    const pending = fn(id);
+    if (pending && typeof (pending as Promise<unknown>).catch === "function") {
+      (pending as Promise<unknown>).catch((error: unknown) =>
+        console.error(`[Bridge] ${names[0]} failed:`, error)
+      );
+    }
+  } catch (error) {
+    console.error(`[Bridge] ${names[0]} failed:`, error);
+  }
+}
+
+function bridgeDownloadsClear(): void {
+  bridgeDownloadAction(["clear", "downloadsClear", "downloads-clear"], "");
+}
+
+function bridgeOnDownloadsUpdated(
+  callback: (downloads: DownloadRecord[]) => void
+): boolean {
+  const root = electronApiRoot();
+  if (!root) return false;
+  const candidates: Array<{ target: Record<string, unknown>; names: string[] }> = [];
+  for (const ns of ["downloads", "downloadsAPI", "downloadsApi"]) {
+    const group = root[ns];
+    if (group && typeof group === "object") {
+      candidates.push({
+        target: group as Record<string, unknown>,
+        names: ["onUpdated", "onDownloadsUpdated", "onDownloadsUpdate"],
+      });
+    }
+  }
+  candidates.push({
+    target: root,
+    names: ["onDownloadsUpdated", "onDownloadsUpdate"],
+  });
+  for (const candidate of candidates) {
+    for (const name of candidate.names) {
+      const fn = candidate.target[name];
+      if (typeof fn !== "function") continue;
+      try {
+        (fn as AnyFunction).call(candidate.target, (payload: unknown) => {
+          callback(normalizeDownloadRecords(payload));
+        });
+        return true;
+      } catch (error) {
+        console.error("[Bridge] downloads subscription failed:", error);
+      }
+    }
+  }
+  return false;
+}
+
+// ---- Friendly error mapping (slice 7) ----
+
+interface FriendlyError {
+  message: string;
+  hint?: string;
+  code?: string;
+}
+
+function stripErrorPrefix(raw: string): string {
+  return raw
+    .replace(/^Error invoking remote method '[^']+':\s*(?:[A-Za-z]*Error:\s*)?/, "")
+    .replace(/^Error:\s*/i, "")
+    .trim();
+}
+
+const FRIENDLY_CODE_MESSAGES: Record<string, { message: string; hint?: string }> = {
+  unreachable: {
+    message: "Can't reach the AI service. Is it running?",
+    hint: "For LM Studio, open the app, load a model and start the local server. For Hermes, check the base URL in Settings.",
+  },
+  auth: {
+    message: "The API key was rejected.",
+    hint: "Check the key in Settings — on a Hermes gateway it is API_SERVER_KEY.",
+  },
+  not_found: {
+    message: "That endpoint wasn't found.",
+    hint: "Check the URL: OpenAI-compatible endpoints usually end with /v1/chat/completions, Hermes ones with /v1.",
+  },
+  timeout: {
+    message: "The request timed out.",
+    hint: "Check your network, or try a shorter prompt.",
+  },
+  rate_limit: {
+    message: "The provider is rate-limiting requests.",
+    hint: "Wait a moment, then hit Retry.",
+  },
+  server: {
+    message: "The provider had a server error.",
+    hint: "Try again in a moment.",
+  },
+  aborted: {
+    message: "The request was stopped.",
+  },
+  unknown: {
+    message: "The request failed.",
+  },
+};
+
+/**
+ * Turn a thrown error (or an IPC rejection) into a plain-language message,
+ * optional hint line and code for the inline error card.
+ */
+function friendlyError(error: unknown): FriendlyError {
+  const record =
+    error && typeof error === "object"
+      ? (error as Record<string, unknown>)
+      : null;
+  const inlineFriendly =
+    record && typeof record.friendly === "string"
+      ? record.friendly.trim()
+      : "";
+  const inlineHint =
+    record && typeof record.hint === "string" ? record.hint.trim() : "";
+  const inlineCode =
+    record && typeof record.errorCode === "string"
+      ? record.errorCode
+      : record && typeof record.code === "string"
+      ? record.code
+      : "";
+
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+      ? error
+      : "";
+  const message = stripErrorPrefix(raw);
+
+  if (inlineFriendly) {
+    return {
+      message: inlineFriendly,
+      hint: inlineHint || undefined,
+      code: inlineCode || undefined,
+    };
+  }
+
+  const haystack = `${inlineCode} ${message}`.toLowerCase();
+  let code = inlineCode;
+  if (!code) {
+    if (/unreachable|econnrefused|enotfound|failed to fetch|networkerror|load failed|fetch failed|socket hang up|err_connection/.test(haystack)) code = "unreachable";
+    else if (/\b401\b|\b403\b|unauthori[sz]ed|invalid api key|api key|authentication/.test(haystack)) code = "auth";
+    else if (/\b404\b|not found/.test(haystack)) code = "not_found";
+    else if (/\b429\b|rate.?limit|too many requests/.test(haystack)) code = "rate_limit";
+    else if (/\b5\d\d\b|internal server error|bad gateway|service unavailable/.test(haystack)) code = "server";
+    else if (/timeout|timed out|etimedout/.test(haystack)) code = "timeout";
+    else if (/abort/.test(haystack)) code = "aborted";
+    else code = "unknown";
+  }
+
+  const mapped = FRIENDLY_CODE_MESSAGES[code];
+  if (mapped && (code !== "unknown" || !message)) {
+    return {
+      message: mapped.message,
+      hint: inlineHint || mapped.hint,
+      code,
+    };
+  }
+  return {
+    message: message || mapped?.message || "The request failed.",
+    hint: inlineHint || mapped?.hint || undefined,
+    code,
+  };
+}
+
+// =====================================================================
+// Slice 7: EN/PT UI language dictionary (~core chrome strings)
+// =====================================================================
+
+type Lang = "en" | "pt";
+
+const I18N: Record<Lang, Record<string, string>> = {
+  en: {
+    "toolbar.back": "Back",
+    "toolbar.forward": "Forward",
+    "toolbar.reload": "Reload",
+    "toolbar.urlPlaceholder": "Enter URL or search...",
+    "toolbar.summarize": "📄 Summarize",
+    "toolbar.extract": "🔍 Extract",
+    "toolbar.bookmark": "⭐ Bookmark",
+    "toolbar.interrupt": "⛔ INTERRUPT",
+    "toolbar.agentMode": "Agent Mode",
+    "toolbar.autoApprove": "Auto-Approve",
+    "toolbar.autoApproveTitle": "Let AI execute actions without asking for confirmation",
+    "toolbar.help": "Help (?)",
+    "toolbar.helpTitle": "Help and keyboard shortcuts",
+    "toolbar.theme": "Cycle theme",
+    "toolbar.sidebarShow": "Show sidebar",
+    "toolbar.sidebarHide": "Hide sidebar",
+    "tab.chat": "💬 Chat",
+    "tab.settings": "⚙️ Settings",
+    "tab.tools": "🛠️ Tools",
+    "tab.bookmarks": "⭐ Bookmarks",
+    "chat.new": "New",
+    "chat.newTitle": "Start a new conversation",
+    "chat.history": "History",
+    "chat.historyTitle": "Saved conversations",
+    "chat.activity": "Activity",
+    "chat.activityTitle": "Activity log",
+    "chat.useContext": "Use page context",
+    "chat.useSelection": "Use selected text",
+    "chat.inputPlaceholder": "Ask AI about this page or anything else...",
+    "chat.send": "Send",
+    "chat.clear": "Clear",
+    "chat.copy": "Copy",
+    "chat.regenerate": "Regenerate",
+    "chat.delete": "Delete",
+    "chat.copied": "Copied to clipboard",
+    "chat.copyFailed": "Could not copy",
+    "chat.thinking": "Thinking",
+    "chat.toolCalls": "tool calls",
+    "chip.summarize": "Summarize this page",
+    "chip.tab": "What's on this tab?",
+    "chip.selection": "Explain my selection",
+    "chip.tabs": "Compare open tabs",
+    "error.title": "Something went wrong",
+    "error.retry": "Retry",
+    "error.noRetry": "Nothing to retry yet.",
+    "help.title": "Help & shortcuts",
+    "help.close": "Close",
+    "help.shortcuts": "Keyboard shortcuts",
+    "help.key.newTab": "New tab",
+    "help.key.closeTab": "Close tab",
+    "help.key.reopenTab": "Reopen closed tab",
+    "help.key.urlBar": "Focus the address bar",
+    "help.key.reload": "Reload the page",
+    "help.key.stop": "Stop the current request",
+    "help.key.help": "Open this help",
+    "help.agent": "Agent mode",
+    "help.agentBody": "With Agent mode on, the AI can act on your browser tab: navigate, click, type and run page scripts. Each step arrives as a structured action the app runs for you — and you can stop it at any time with the Interrupt button or Esc.",
+    "help.permissions": "Permission tiers",
+    "help.permRead": "Read-only — reading the page and snapshotting change nothing.",
+    "help.permAsk": "Asks approval — actions that change the page (click, type, navigate…) ask first, and you can allow them for the current site.",
+    "help.permAlways": "Always asks — scripts, file uploads and shell commands always need your approval.",
+    "help.data": "Where your data lives",
+    "help.dataBody": "Settings, theme, language, sidebar width and bookmarks live in this window's localStorage. Conversations are saved locally by the app, and the audit log of every tool action is in the Activity panel.",
+    "settings.title": "Settings",
+    "settings.appearance": "Appearance",
+    "settings.theme": "Theme",
+    "settings.language": "Language",
+    "settings.appearanceHint": "Colors apply instantly and are remembered on this machine.",
+    "settings.provider": "AI Provider",
+    "settings.endpoint": "API Endpoint",
+    "settings.modelName": "Model Name",
+    "settings.apiKey": "API Key",
+    "settings.model": "Model",
+    "settings.baseUrl": "Base URL",
+    "settings.profile": "Profile",
+    "settings.temperature": "Temperature (0-1)",
+    "settings.maxTokens": "Max Tokens",
+    "settings.testConnection": "Test Connection",
+    "settings.runSetup": "Run setup again",
+    "settings.hermes": "Hermes",
+    "settings.remote": "Remote control",
+    "settings.browser": "Browser",
+    "settings.privacy": "Privacy",
+    "settings.adBlock": "Enable Ad Blocker",
+    "settings.clearData": "Clear browsing data",
+    "settings.clearDataHint": "Cookies, site storage and cache — you will be signed out of sites.",
+    "settings.tabSleep": "Sleep inactive tabs after",
+    "settings.sleepOff": "Off",
+    "settings.sleep15": "15 minutes",
+    "settings.sleep30": "30 minutes",
+    "settings.sleep60": "60 minutes",
+    "settings.downloads": "Downloads",
+    "settings.downloadsEmpty": "No downloads yet.",
+    "settings.downloadsClear": "Clear list",
+    "settings.downloadsOpen": "Open",
+    "settings.downloadsCancel": "Cancel",
+    "settings.anthropicHint": "Get your API key from console.anthropic.com",
+    "settings.hermesKeyHint": "Saved by the app in its user-data folder, never in this window. Leave the field empty to clear the key.",
+    "settings.modelPlaceholder": "e.g., llama-2-7b, mistral-7b",
+    "settings.agentCardHint": "Blocks common ads and trackers",
+    "provider.lmstudio": "LM Studio (Local)",
+    "provider.anthropic": "Anthropic (Claude)",
+    "provider.hermes": "Hermes (gateway)",
+    "language.en": "English",
+    "language.pt": "Português",
+    "language.saved": "Language saved",
+    "activity.title": "Activity log",
+    "activity.allowed": "Allowed actions",
+    "activity.rulesEmpty": "No always-allow rules yet.",
+    "activity.rulesUnavailable": "Allowed actions are unavailable.",
+    "activity.revoke": "Revoke",
+    "activity.revoked": "Allowed action revoked",
+    "activity.revokeFailed": "Could not revoke allowed action",
+    "activity.refresh": "Refresh",
+    "common.close": "Close",
+    "common.cancel": "Cancel",
+    "common.ok": "OK",
+    "update.available": "available — View release",
+    "update.dismiss": "Dismiss",
+    "ob.welcomeTitle": "Welcome to AI Browser",
+    "ob.welcomeLead": "A private browser with AI in the sidebar.",
+    "ob.f1Title": "💬 Chat with the page",
+    "ob.f1Body": "Ask about what you're reading — the page is sent with your question.",
+    "ob.f2Title": "🤖 Agent mode",
+    "ob.f2Body": "Let the AI click, type and navigate for you, with your approval.",
+    "ob.f3Title": "🧠 Hermes gateway",
+    "ob.f3Body": "Stream answers and watch a live timeline of the tools it uses.",
+    "ob.next": "Next",
+    "ob.back": "Back",
+    "ob.skip": "Skip setup",
+    "ob.providerTitle": "Choose your AI provider",
+    "ob.lmstudio": "LM Studio",
+    "ob.lmstudioDesc": "Runs on this computer. No account, no cloud.",
+    "ob.anthropic": "Anthropic",
+    "ob.anthropicDesc": "Claude models with your own API key.",
+    "ob.hermes": "Hermes",
+    "ob.hermesDesc": "A Hermes gateway: streaming answers and live tool calls.",
+    "ob.detect": "Detect LM Studio",
+    "ob.testConnection": "Test connection",
+    "ob.endpoint": "API endpoint",
+    "ob.finishTitle": "You're all set",
+    "ob.finish": "Start browsing",
+    "ob.finishLead": "You can change any of this later in Settings.",
+    "ob.complete": "Setup complete",
+    "ob.detectPending": "Looking for LM Studio on this computer…",
+    "ob.detectUnavailable": "Auto-detect is not available in this build. Enter the endpoint and model by hand.",
+    "ob.detectUnreachable": "Couldn't reach LM Studio at http://127.0.0.1:1234. Open LM Studio, load a model and turn on the local server (Developer → Start Server).",
+    "ob.detectFoundOne": "✓ Found 1 model in LM Studio.",
+    "ob.detectFoundMany": "✓ Found {n} models in LM Studio.",
+    "ob.detectNoModel": "LM Studio is running but no model is loaded. Load a model in LM Studio, then detect again.",
+    "ob.connecting": "Testing the Hermes gateway…",
+    "ob.urlNeeded": "✗ Enter the gateway base URL first.",
+    "ob.urlNeededHint": "It usually looks like http://127.0.0.1:8642/v1",
+    "ob.testUnavailable": "✗ Connection test is not available in this build.",
+    "ob.testUnavailableHint": "The app needs the hermes-connect-test bridge from preload.",
+    "ob.connected": "✓ Connected",
+    "ob.connectFailed": "Could not connect to the gateway.",
+    "privacy.cleared": "Browsing data cleared",
+    "privacy.unavailable": "This feature is not available in this build.",
+  },
+  pt: {
+    "toolbar.back": "Voltar",
+    "toolbar.forward": "Avançar",
+    "toolbar.reload": "Recarregar",
+    "toolbar.urlPlaceholder": "Introduza um URL ou pesquise...",
+    "toolbar.summarize": "📄 Resumir",
+    "toolbar.extract": "🔍 Extrair",
+    "toolbar.bookmark": "⭐ Marcador",
+    "toolbar.interrupt": "⛔ INTERROMPER",
+    "toolbar.agentMode": "Modo agente",
+    "toolbar.autoApprove": "Aprovação automática",
+    "toolbar.autoApproveTitle": "Deixar a IA executar ações sem pedir confirmação",
+    "toolbar.help": "Ajuda (?)",
+    "toolbar.helpTitle": "Ajuda e atalhos de teclado",
+    "toolbar.theme": "Mudar tema",
+    "toolbar.sidebarShow": "Mostrar barra lateral",
+    "toolbar.sidebarHide": "Ocultar barra lateral",
+    "tab.chat": "💬 Conversa",
+    "tab.settings": "⚙️ Definições",
+    "tab.tools": "🛠️ Ferramentas",
+    "tab.bookmarks": "⭐ Marcadores",
+    "chat.new": "Nova",
+    "chat.newTitle": "Iniciar uma nova conversa",
+    "chat.history": "Histórico",
+    "chat.historyTitle": "Conversas guardadas",
+    "chat.activity": "Atividade",
+    "chat.activityTitle": "Registo de atividade",
+    "chat.useContext": "Usar contexto da página",
+    "chat.useSelection": "Usar texto selecionado",
+    "chat.inputPlaceholder": "Pergunte à IA sobre esta página ou outra coisa...",
+    "chat.send": "Enviar",
+    "chat.clear": "Limpar",
+    "chat.copy": "Copiar",
+    "chat.regenerate": "Regenerar",
+    "chat.delete": "Apagar",
+    "chat.copied": "Copiado para a área de transferência",
+    "chat.copyFailed": "Não foi possível copiar",
+    "chat.thinking": "A pensar",
+    "chat.toolCalls": "chamadas de ferramentas",
+    "chip.summarize": "Resumir esta página",
+    "chip.tab": "O que está neste separador?",
+    "chip.selection": "Explicar a minha seleção",
+    "chip.tabs": "Comparar separadores abertos",
+    "error.title": "Algo correu mal",
+    "error.retry": "Tentar novamente",
+    "error.noRetry": "Ainda não há nada para tentar novamente.",
+    "help.title": "Ajuda e atalhos",
+    "help.close": "Fechar",
+    "help.shortcuts": "Atalhos de teclado",
+    "help.key.newTab": "Novo separador",
+    "help.key.closeTab": "Fechar separador",
+    "help.key.reopenTab": "Reabrir separador fechado",
+    "help.key.urlBar": "Focar a barra de endereço",
+    "help.key.reload": "Recarregar a página",
+    "help.key.stop": "Parar o pedido atual",
+    "help.key.help": "Abrir esta ajuda",
+    "help.agent": "Modo agente",
+    "help.agentBody": "Com o modo agente ligado, a IA pode atuar no seu separador: navegar, clicar, escrever e executar scripts. Cada passo chega como uma ação estruturada que a aplicação executa por si — e pode pará-la a qualquer momento com o botão Interromper ou Esc.",
+    "help.permissions": "Níveis de permissão",
+    "help.permRead": "Só leitura — ler a página e tirar snapshots não altera nada.",
+    "help.permAsk": "Pede aprovação — ações que alteram a página (clicar, escrever, navegar…) pedem primeiro, e pode permiti-las para o site atual.",
+    "help.permAlways": "Pede sempre — scripts, envio de ficheiros e comandos de shell precisam sempre da sua aprovação.",
+    "help.data": "Onde estão os seus dados",
+    "help.dataBody": "Definições, tema, idioma, largura da barra lateral e marcadores ficam no localStorage desta janela. As conversas são guardadas localmente pela aplicação, e o registo de auditoria de cada ação está no painel Atividade.",
+    "settings.title": "Definições",
+    "settings.appearance": "Aspeto",
+    "settings.theme": "Tema",
+    "settings.language": "Idioma",
+    "settings.appearanceHint": "As cores aplicam-se de imediato e ficam guardadas nesta máquina.",
+    "settings.provider": "Fornecedor de IA",
+    "settings.endpoint": "Endpoint da API",
+    "settings.modelName": "Nome do modelo",
+    "settings.apiKey": "Chave da API",
+    "settings.model": "Modelo",
+    "settings.baseUrl": "URL base",
+    "settings.profile": "Perfil",
+    "settings.temperature": "Temperatura (0-1)",
+    "settings.maxTokens": "Tokens máximos",
+    "settings.testConnection": "Testar ligação",
+    "settings.runSetup": "Repetir configuração",
+    "settings.hermes": "Hermes",
+    "settings.remote": "Controlo remoto",
+    "settings.browser": "Navegador",
+    "settings.privacy": "Privacidade",
+    "settings.adBlock": "Ativar bloqueador de anúncios",
+    "settings.clearData": "Limpar dados de navegação",
+    "settings.clearDataHint": "Cookies, armazenamento de sites e cache — a sessão nos sites será terminada.",
+    "settings.tabSleep": "Suspender separadores inativos após",
+    "settings.sleepOff": "Nunca",
+    "settings.sleep15": "15 minutos",
+    "settings.sleep30": "30 minutos",
+    "settings.sleep60": "60 minutos",
+    "settings.downloads": "Transferências",
+    "settings.downloadsEmpty": "Ainda não há transferências.",
+    "settings.downloadsClear": "Limpar lista",
+    "settings.downloadsOpen": "Abrir",
+    "settings.downloadsCancel": "Cancelar",
+    "settings.anthropicHint": "Obtenha a chave em console.anthropic.com",
+    "settings.hermesKeyHint": "Guardada pela aplicação na pasta de dados, nunca nesta janela. Deixe vazio para apagar a chave.",
+    "settings.modelPlaceholder": "ex.: llama-2-7b, mistral-7b",
+    "settings.agentCardHint": "Bloqueia anúncios e rastreadores comuns",
+    "provider.lmstudio": "LM Studio (Local)",
+    "provider.anthropic": "Anthropic (Claude)",
+    "provider.hermes": "Hermes (gateway)",
+    "language.en": "English",
+    "language.pt": "Português",
+    "language.saved": "Idioma guardado",
+    "activity.title": "Registo de atividade",
+    "activity.allowed": "Ações permitidas",
+    "activity.rulesEmpty": "Ainda não há regras de permissão automática.",
+    "activity.rulesUnavailable": "As ações permitidas não estão disponíveis.",
+    "activity.revoke": "Revogar",
+    "activity.revoked": "Ação permitida revogada",
+    "activity.revokeFailed": "Não foi possível revogar a ação permitida",
+    "activity.refresh": "Atualizar",
+    "common.close": "Fechar",
+    "common.cancel": "Cancelar",
+    "common.ok": "OK",
+    "update.available": "disponível — Ver versão",
+    "update.dismiss": "Dispensar",
+    "ob.welcomeTitle": "Bem-vindo ao AI Browser",
+    "ob.welcomeLead": "Um navegador privado com IA na barra lateral.",
+    "ob.f1Title": "💬 Conversar com a página",
+    "ob.f1Body": "Pergunte sobre o que está a ler — a página segue com a sua pergunta.",
+    "ob.f2Title": "🤖 Modo agente",
+    "ob.f2Body": "Deixe a IA clicar, escrever e navegar por si, com a sua aprovação.",
+    "ob.f3Title": "🧠 Gateway Hermes",
+    "ob.f3Body": "Respostas em streaming e uma linha temporal das ferramentas usadas.",
+    "ob.next": "Seguinte",
+    "ob.back": "Anterior",
+    "ob.skip": "Saltar configuração",
+    "ob.providerTitle": "Escolha o fornecedor de IA",
+    "ob.lmstudio": "LM Studio",
+    "ob.lmstudioDesc": "Corre neste computador. Sem conta, sem nuvem.",
+    "ob.anthropic": "Anthropic",
+    "ob.anthropicDesc": "Modelos Claude com a sua própria chave.",
+    "ob.hermes": "Hermes",
+    "ob.hermesDesc": "Um gateway Hermes: respostas em streaming e ferramentas em direto.",
+    "ob.detect": "Detetar LM Studio",
+    "ob.testConnection": "Testar ligação",
+    "ob.endpoint": "Endpoint da API",
+    "ob.finishTitle": "Está tudo pronto",
+    "ob.finish": "Começar a navegar",
+    "ob.finishLead": "Pode alterar tudo mais tarde nas Definições.",
+    "ob.complete": "Configuração concluída",
+    "ob.detectPending": "A procurar o LM Studio neste computador…",
+    "ob.detectUnavailable": "A deteção automática não está disponível nesta versão. Introduza o endpoint e o modelo manualmente.",
+    "ob.detectUnreachable": "Não foi possível contactar o LM Studio em http://127.0.0.1:1234. Abra o LM Studio, carregue um modelo e ligue o servidor local (Developer → Start Server).",
+    "ob.detectFoundOne": "✓ Encontrado 1 modelo no LM Studio.",
+    "ob.detectFoundMany": "✓ Encontrados {n} modelos no LM Studio.",
+    "ob.detectNoModel": "O LM Studio está a correr mas não há modelo carregado. Carregue um modelo e detete novamente.",
+    "ob.connecting": "A testar o gateway Hermes…",
+    "ob.urlNeeded": "✗ Introduza primeiro o URL base do gateway.",
+    "ob.urlNeededHint": "Normalmente é http://127.0.0.1:8642/v1",
+    "ob.testUnavailable": "✗ O teste de ligação não está disponível nesta versão.",
+    "ob.testUnavailableHint": "A aplicação precisa da ponte hermes-connect-test do preload.",
+    "ob.connected": "✓ Ligado",
+    "ob.connectFailed": "Não foi possível ligar ao gateway.",
+    "privacy.cleared": "Dados de navegação limpos",
+    "privacy.unavailable": "Esta funcionalidade não está disponível nesta versão.",
+  },
+};
+
+let currentLang: Lang = "en";
+
+function isLang(value: unknown): value is Lang {
+  return value === "en" || value === "pt";
+}
+
+function t(key: string): string {
+  const table = I18N[currentLang] || I18N.en;
+  return table[key] ?? I18N.en[key] ?? key;
 }
 
 // Approval outcomes reported by the main process (it owns all dialogs now).
@@ -325,10 +1115,29 @@ class AIBrowser {
   private urlPulseTimer: number | null = null;
   private navProgressTimer: number | null = null;
 
+  // Slice 7: live agent activity, thinking block and folded turn extras
+  private liveAgentCardEl: HTMLElement | null = null;
+  private liveAgentListEl: HTMLElement | null = null;
+  private liveAgentRows = new Map<string, AgentActivityRow>();
+  private liveReasoningWrapEl: HTMLElement | null = null;
+  private liveReasoningTextEl: HTMLElement | null = null;
+  private liveReasoningText = "";
+  private foldedExtras: TurnExtras | null = null;
+  private messageMeta = new WeakMap<HTMLElement, Message>();
+  private lastUserMessageText = "";
+
+  // Slice 7: language, onboarding, downloads
+  private lang: Lang = "en";
+  private onboardingProvider: AISettings["provider"] | null = null;
+  private onboardingStep = 0;
+  private downloads: DownloadRecord[] = [];
+  private downloadsSubscribed = false;
+
   constructor() {
     // Load settings from localStorage or use defaults
     this.settings = this.loadSettings();
     this.loadTheme();
+    this.loadLanguage();
     this.loadBookmarks();
     this.loadAutoApprove();
     this.init();
@@ -344,6 +1153,11 @@ class AIBrowser {
     this.setupConversationUI();
     this.setupActivityUI();
     this.setupRemoteControlUI();
+    this.setupOnboardingUI();
+    this.setupChatPolishUI();
+    this.setupLanguageUI();
+    this.setupPrivacyUI();
+    this.setupUpdateBanner();
     this.toggleAutoApproveVisibility(); // Set initial visibility
     this.addSystemMessage("AI Browser initialized. Ready to assist!");
   }
@@ -762,7 +1576,9 @@ class AIBrowser {
     document.body.classList.toggle("sidebar-collapsed", this.sidebarCollapsed);
     const toggle = document.getElementById("sidebar-toggle");
     if (toggle) {
-      const label = this.sidebarCollapsed ? "Show sidebar" : "Hide sidebar";
+      const label = this.sidebarCollapsed
+        ? t("toolbar.sidebarShow")
+        : t("toolbar.sidebarHide");
       toggle.textContent = this.sidebarCollapsed ? "◧" : "◨";
       toggle.title = label;
       toggle.setAttribute("aria-label", label);
@@ -1097,6 +1913,15 @@ class AIBrowser {
       labelEl.textContent = label;
       pill.appendChild(labelEl);
 
+      // Slice 7: 💤 marker for tabs main has frozen (memory saver).
+      if (tab.sleeping === true) {
+        const sleepEl = document.createElement("span");
+        sleepEl.className = "tab-sleeping";
+        sleepEl.textContent = "💤";
+        sleepEl.title = "Sleeping";
+        pill.appendChild(sleepEl);
+      }
+
       const closeBtn = document.createElement("button");
       closeBtn.type = "button";
       closeBtn.className = "tab-close";
@@ -1327,6 +2152,7 @@ class AIBrowser {
       // rotated token sitting in the DOM once the user leaves Settings.
       if (tabName === "settings") {
         void this.refreshRemoteStatus();
+        void this.refreshDownloads();
       } else {
         this.clearRemoteToken();
       }
@@ -1428,18 +2254,22 @@ class AIBrowser {
   }
 
   /**
-   * Add a message to the chat UI
+   * Add a message to the chat UI.
+   * Slice 7: assistant messages render safe markdown, every user/assistant
+   * message gets hover actions, and a finished streamed turn folds its
+   * thinking block + tool-call summary under the answer. Returns the element.
    */
   private addMessage(
     role: "user" | "assistant" | "system",
     content: string,
     context?: string
-  ) {
+  ): HTMLElement | null {
     const messagesContainer = document.getElementById("chat-messages");
-    if (!messagesContainer) return;
+    if (!messagesContainer) return null;
 
     const messageDiv = document.createElement("div");
     messageDiv.className = `message ${role}`;
+    messageDiv.dataset.role = role;
 
     // Add context badge if provided
     if (context) {
@@ -1452,8 +2282,21 @@ class AIBrowser {
     // Message content bubble
     const contentDiv = document.createElement("div");
     contentDiv.className = "message-content";
-    contentDiv.textContent = content;
+    if (role === "assistant") {
+      contentDiv.classList.add("md");
+      this.renderMarkdownInto(contentDiv, content);
+      // Keep the raw markdown retrievable (Copy, tests) after rendering.
+      messageDiv.dataset.rawContent = content;
+    } else {
+      contentDiv.textContent = content;
+    }
     messageDiv.appendChild(contentDiv);
+
+    // Folded thinking block + 🧰 tool-call summary from the streamed turn.
+    if (role === "assistant") {
+      const extras = this.buildExtrasElement();
+      if (extras) messageDiv.appendChild(extras);
+    }
 
     // Add timestamp (except for system messages)
     if (role !== "system") {
@@ -1464,14 +2307,19 @@ class AIBrowser {
         minute: "2-digit",
       });
       messageDiv.appendChild(timestamp);
+      messageDiv.appendChild(
+        this.buildMessageActions(role, content, messageDiv)
+      );
     }
 
     messagesContainer.appendChild(messageDiv);
+    this.updatePromptChips();
 
     // Smooth scroll to bottom with a slight delay for animation
     requestAnimationFrame(() => {
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
     });
+    return messageDiv;
   }
 
   /**
@@ -1489,10 +2337,12 @@ class AIBrowser {
     this.transcript = [];
     this.currentConversationId = null;
     this.clearLiveAssistant();
+    this.resetLiveTurn();
     const messagesContainer = document.getElementById("chat-messages");
     if (messagesContainer) {
       messagesContainer.textContent = "";
     }
+    this.updatePromptChips();
     this.addSystemMessage("Chat cleared");
   }
 
@@ -1538,16 +2388,36 @@ class AIBrowser {
   }
 
   /**
-   * Register exactly one hermes-chunk listener for the lifetime of the window.
+   * Register exactly one hermes-chunk (and slice 7: tool/reasoning) listener
+   * for the lifetime of the window.
    */
   private setupHermesStreaming() {
     if (this.hermesChunkListenerBound) return;
     const api = this.hermesApi();
-    if (!api || typeof api.onChunk !== "function") {
-      console.warn("[Hermes] hermes.onChunk is not available");
+    if (!api) {
+      console.warn("[Hermes] window.electronAPI.hermes is not available");
       return;
     }
-    api.onChunk((data) => this.handleHermesChunk(data));
+    if (typeof api.onChunk === "function") {
+      api.onChunk((data) => this.handleHermesChunk(data));
+    } else {
+      console.warn("[Hermes] hermes.onChunk is not available");
+    }
+    // Slice 7: live tool-call timeline + thinking deltas (guarded, optional).
+    if (typeof api.onToolEvent === "function") {
+      try {
+        api.onToolEvent((data) => this.handleHermesToolEvent(data));
+      } catch (error) {
+        console.error("[Hermes] onToolEvent subscribe failed:", error);
+      }
+    }
+    if (typeof api.onReasoning === "function") {
+      try {
+        api.onReasoning((data) => this.handleHermesReasoning(data));
+      } catch (error) {
+        console.error("[Hermes] onReasoning subscribe failed:", error);
+      }
+    }
     this.hermesChunkListenerBound = true;
   }
 
@@ -1570,6 +2440,352 @@ class AIBrowser {
     requestAnimationFrame(() => {
       container.scrollTop = container.scrollHeight;
     });
+  }
+
+  /**
+   * Insert one of the live-turn elements (thinking block, agent card, answer
+   * bubble) in a stable order: thinking < agent activity < streaming bubble.
+   */
+  private insertLiveElement(el: HTMLElement, rank: number): void {
+    const container = document.getElementById("chat-messages");
+    if (!container) return;
+    const order: Array<[HTMLElement | null, number]> = [
+      [this.liveReasoningWrapEl, 0],
+      [this.liveAgentCardEl, 1],
+      [this.liveAssistantEl, 2],
+    ];
+    for (const [node, nodeRank] of order) {
+      if (!node || node === el || nodeRank <= rank) continue;
+      if (node.parentElement === container) {
+        container.insertBefore(el, node);
+        return;
+      }
+    }
+    container.appendChild(el);
+  }
+
+  /**
+   * Slice 7: one gateway tool-progress frame → a row in the live Agent
+   * activity card (keyed by toolCallId; spinner while running, ✓ when done).
+   */
+  private handleHermesToolEvent(data: HermesToolEventPayload) {
+    if (!data || typeof data.requestId !== "string") return;
+    if (!this.activeRequestId || data.requestId !== this.activeRequestId) {
+      return;
+    }
+    const tool =
+      typeof data.tool === "string" && data.tool.trim() ? data.tool.trim() : "tool";
+    const toolCallId =
+      typeof data.toolCallId === "string" && data.toolCallId.trim()
+        ? data.toolCallId.trim()
+        : "";
+    const key = toolCallId || `row-${this.liveAgentRows.size}`;
+    const emoji =
+      typeof data.emoji === "string" && data.emoji.trim()
+        ? data.emoji.trim()
+        : "🔧";
+    const label =
+      typeof data.label === "string" && data.label.trim()
+        ? data.label.trim()
+        : tool;
+    const done = data.status === "completed";
+
+    const card = this.ensureAgentCard();
+    if (!card || !this.liveAgentListEl) return;
+
+    let row = this.liveAgentRows.get(key);
+    if (!row) {
+      const rowEl = document.createElement("div");
+      rowEl.className = "agent-row";
+      rowEl.dataset.toolCallId = key;
+
+      const emojiEl = document.createElement("span");
+      emojiEl.className = "agent-row-emoji";
+      emojiEl.textContent = emoji;
+      rowEl.appendChild(emojiEl);
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "agent-row-label";
+      labelEl.textContent = label;
+      rowEl.appendChild(labelEl);
+
+      const statusEl = document.createElement("span");
+      statusEl.className = "agent-row-status running";
+      rowEl.appendChild(statusEl);
+      this.paintAgentRowStatus(statusEl, false);
+
+      this.liveAgentListEl.appendChild(rowEl);
+      row = { el: rowEl, labelEl, statusEl, emoji, label, done: false };
+      this.liveAgentRows.set(key, row);
+    } else if (label && label !== row.label) {
+      row.label = label;
+      row.labelEl.textContent = label;
+    }
+
+    if (done && !row.done) {
+      row.done = true;
+      row.el.classList.add("done");
+      this.paintAgentRowStatus(row.statusEl, true);
+    } else if (!done && row.done) {
+      row.done = false;
+      row.el.classList.remove("done");
+      this.paintAgentRowStatus(row.statusEl, false);
+    }
+
+    const container = document.getElementById("chat-messages");
+    if (container) {
+      requestAnimationFrame(() => {
+        container.scrollTop = container.scrollHeight;
+      });
+    }
+  }
+
+  private paintAgentRowStatus(statusEl: HTMLElement, done: boolean): void {
+    statusEl.textContent = "";
+    statusEl.classList.toggle("running", !done);
+    statusEl.classList.toggle("done", done);
+    if (done) {
+      statusEl.textContent = "✓";
+      return;
+    }
+    const spinner = document.createElement("span");
+    spinner.className = "agent-spinner";
+    spinner.setAttribute("aria-hidden", "true");
+    statusEl.appendChild(spinner);
+  }
+
+  private ensureAgentCard(): HTMLElement | null {
+    if (!document.getElementById("chat-messages")) return null;
+    if (
+      this.liveAgentCardEl &&
+      this.liveAgentCardEl.parentElement ===
+        document.getElementById("chat-messages")
+    ) {
+      return this.liveAgentCardEl;
+    }
+    const card = document.createElement("div");
+    card.className = "agent-activity";
+    card.setAttribute("role", "status");
+    card.setAttribute("aria-live", "polite");
+
+    const title = document.createElement("div");
+    title.className = "agent-activity-title";
+    title.textContent = "🤖 Agent activity";
+    card.appendChild(title);
+
+    const list = document.createElement("div");
+    list.className = "agent-activity-list";
+    card.appendChild(list);
+
+    this.liveAgentCardEl = card;
+    this.liveAgentListEl = list;
+    this.liveAgentRows.clear();
+    this.insertLiveElement(card, 1);
+    return card;
+  }
+
+  private removeAgentCard(): void {
+    if (this.liveAgentCardEl && this.liveAgentCardEl.parentNode) {
+      this.liveAgentCardEl.parentNode.removeChild(this.liveAgentCardEl);
+    }
+    this.liveAgentCardEl = null;
+    this.liveAgentListEl = null;
+  }
+
+  /**
+   * Slice 7: reasoning_content deltas → compact, auto-collapsed ▸ Thinking
+   * block above the answer (mono, muted). Text only, never innerHTML.
+   */
+  private handleHermesReasoning(data: HermesReasoningPayload) {
+    if (!data || typeof data.requestId !== "string") return;
+    if (!this.activeRequestId || data.requestId !== this.activeRequestId) {
+      return;
+    }
+    if (typeof data.delta !== "string" || data.delta.length === 0) return;
+
+    if (!this.ensureReasoningBlock()) return;
+    if (!this.liveReasoningTextEl) return;
+    this.liveReasoningText += data.delta;
+    this.liveReasoningTextEl.textContent = this.liveReasoningText;
+  }
+
+  private ensureReasoningBlock(): boolean {
+    const container = document.getElementById("chat-messages");
+    if (!container) return false;
+    if (
+      this.liveReasoningWrapEl &&
+      this.liveReasoningWrapEl.parentElement === container &&
+      this.liveReasoningTextEl
+    ) {
+      return true;
+    }
+    const details = document.createElement("details");
+    details.className = "thinking-block";
+
+    const summary = document.createElement("summary");
+    summary.className = "thinking-summary";
+    summary.textContent = `▸ ${t("chat.thinking")}`;
+    details.appendChild(summary);
+
+    const body = document.createElement("pre");
+    body.className = "thinking-text";
+    details.appendChild(body);
+
+    details.addEventListener("toggle", () => {
+      summary.textContent = `${
+        details.open ? "▾" : "▸"
+      } ${t("chat.thinking")}`;
+    });
+
+    this.liveReasoningWrapEl = details;
+    this.liveReasoningTextEl = body;
+    this.liveReasoningText = "";
+    this.insertLiveElement(details, 0);
+    return true;
+  }
+
+  private removeLiveReasoning(): void {
+    if (this.liveReasoningWrapEl && this.liveReasoningWrapEl.parentNode) {
+      this.liveReasoningWrapEl.parentNode.removeChild(this.liveReasoningWrapEl);
+    }
+    this.liveReasoningWrapEl = null;
+    this.liveReasoningTextEl = null;
+    this.liveReasoningText = "";
+  }
+
+  /**
+   * Slice 7: fold the live thinking block + agent activity card into pending
+   * extras that the finished assistant message (or error card) renders as a
+   * collapsed summary under the answer.
+   */
+  private foldLiveExtras(): void {
+    const extras: TurnExtras = {};
+    if (this.liveReasoningText.trim()) {
+      extras.reasoning = this.liveReasoningText;
+    }
+    if (this.liveAgentRows.size > 0) {
+      const tools: ToolCallSummary[] = [];
+      this.liveAgentRows.forEach((row) => {
+        tools.push({ emoji: row.emoji, label: row.label, done: row.done });
+      });
+      extras.tools = tools;
+    }
+    this.removeLiveReasoning();
+    this.removeAgentCard();
+    this.liveAgentRows.clear();
+    this.foldedExtras =
+      extras.reasoning || (extras.tools && extras.tools.length > 0)
+        ? extras
+        : null;
+  }
+
+  /**
+   * Drop every live-turn element and any folded extras (new conversation,
+   * clear chat, history load).
+   */
+  private resetLiveTurn(): void {
+    this.removeLiveReasoning();
+    this.removeAgentCard();
+    this.liveAgentRows.clear();
+    this.foldedExtras = null;
+  }
+
+  /**
+   * Build the collapsed extras (▸ Thinking + 🧰 N tool calls) for a finished
+   * message. Consumes this.foldedExtras.
+   */
+  private buildExtrasElement(): HTMLElement | null {
+    const extras = this.foldedExtras;
+    if (!extras) return null;
+    this.foldedExtras = null;
+
+    const wrap = document.createElement("div");
+    wrap.className = "message-extras";
+    let hasContent = false;
+
+    if (extras.reasoning) {
+      const details = document.createElement("details");
+      details.className = "thinking-block folded";
+      const summary = document.createElement("summary");
+      summary.className = "thinking-summary";
+      summary.textContent = `▸ ${t("chat.thinking")}`;
+      details.appendChild(summary);
+      const body = document.createElement("pre");
+      body.className = "thinking-text";
+      body.textContent = extras.reasoning;
+      details.appendChild(body);
+      details.addEventListener("toggle", () => {
+        summary.textContent = `${
+          details.open ? "▾" : "▸"
+        } ${t("chat.thinking")}`;
+      });
+      wrap.appendChild(details);
+      hasContent = true;
+    }
+
+    if (extras.tools && extras.tools.length > 0) {
+      wrap.appendChild(this.buildToolSummary(extras.tools));
+      hasContent = true;
+    }
+
+    return hasContent ? wrap : null;
+  }
+
+  /**
+   * 🧰 N tool calls ▾ — click toggles the per-call detail rows.
+   */
+  private buildToolSummary(tools: ToolCallSummary[]): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "tool-summary";
+
+    const count = tools.length;
+    const labelFor = (open: boolean): string => {
+      const noun = t("chat.toolCalls");
+      return `🧰 ${count} ${noun} ${open ? "▴" : "▾"}`;
+    };
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "tool-summary-toggle";
+    toggle.textContent = labelFor(false);
+    toggle.setAttribute("aria-expanded", "false");
+
+    const list = document.createElement("div");
+    list.className = "tool-summary-list";
+    list.style.display = "none";
+
+    for (const tool of tools) {
+      const row = document.createElement("div");
+      row.className = "tool-summary-row";
+
+      const emojiEl = document.createElement("span");
+      emojiEl.className = "tool-summary-emoji";
+      emojiEl.textContent = tool.emoji;
+      row.appendChild(emojiEl);
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "tool-summary-label";
+      labelEl.textContent = tool.label;
+      row.appendChild(labelEl);
+
+      const checkEl = document.createElement("span");
+      checkEl.className = "tool-summary-check";
+      checkEl.textContent = tool.done ? "✓" : "•";
+      row.appendChild(checkEl);
+
+      list.appendChild(row);
+    }
+
+    toggle.addEventListener("click", () => {
+      const open = list.style.display === "none";
+      list.style.display = open ? "block" : "none";
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+      toggle.textContent = labelFor(open);
+    });
+
+    wrap.appendChild(toggle);
+    wrap.appendChild(list);
+    return wrap;
   }
 
   /**
@@ -1604,11 +2820,10 @@ class AIBrowser {
     contentDiv.appendChild(cursor);
 
     messageDiv.appendChild(contentDiv);
-    container.appendChild(messageDiv);
-
     this.liveAssistantEl = messageDiv;
     this.liveAssistantTextEl = textSpan;
     this.liveAssistantText = "";
+    this.insertLiveElement(messageDiv, 2);
     return container;
   }
 
@@ -1648,11 +2863,13 @@ class AIBrowser {
     this.transcript = [];
     this.currentConversationId = null;
     this.clearLiveAssistant();
+    this.resetLiveTurn();
     const messagesContainer = document.getElementById("chat-messages");
     if (messagesContainer) {
       messagesContainer.textContent = "";
     }
     this.hideHistoryPanel();
+    this.updatePromptChips();
     this.addSystemMessage("Started a new conversation");
   }
 
@@ -1830,19 +3047,27 @@ class AIBrowser {
       }
 
       this.messages = messages.map((m) => ({ ...m }));
-      this.transcript = messages
+      const transcript: Message[] = messages
         .filter((m) => m.role !== "system")
         .map((m) => ({ ...m }));
+      this.transcript = transcript;
 
       const messagesContainer = document.getElementById("chat-messages");
       if (messagesContainer) {
         messagesContainer.textContent = "";
       }
       this.clearLiveAssistant();
+      this.resetLiveTurn();
 
+      let transcriptIndex = 0;
       for (const message of messages) {
-        this.addMessage(message.role, message.content);
+        const messageEl = this.addMessage(message.role, message.content);
+        if (message.role !== "system") {
+          this.bindMessageMeta(messageEl, transcript[transcriptIndex]);
+          transcriptIndex += 1;
+        }
       }
+      this.updatePromptChips();
       if (messages.length === 0 && typeof record.title === "string") {
         this.addSystemMessage(`Loaded "${record.title}" (empty conversation)`);
       }
@@ -1972,7 +3197,7 @@ class AIBrowser {
     if (!api || typeof api.list !== "function") {
       const empty = document.createElement("div");
       empty.className = "activity-rule-empty";
-      empty.textContent = "Allowed actions are unavailable.";
+      empty.textContent = t("activity.rulesUnavailable");
       container.appendChild(empty);
       return;
     }
@@ -2007,7 +3232,7 @@ class AIBrowser {
     if (valid.length === 0) {
       const empty = document.createElement("div");
       empty.className = "activity-rule-empty";
-      empty.textContent = "No always-allow rules yet.";
+      empty.textContent = t("activity.rulesEmpty");
       container.appendChild(empty);
       return;
     }
@@ -2028,8 +3253,8 @@ class AIBrowser {
       const revokeBtn = document.createElement("button");
       revokeBtn.type = "button";
       revokeBtn.className = "activity-rule-revoke";
-      revokeBtn.textContent = "Revoke";
-      revokeBtn.title = `Revoke ${labelText}`;
+      revokeBtn.textContent = t("activity.revoke");
+      revokeBtn.title = `${t("activity.revoke")} ${labelText}`;
       revokeBtn.addEventListener("click", () => {
         void this.revokePermissionRule(rule.key);
       });
@@ -2048,11 +3273,11 @@ class AIBrowser {
     try {
       const result = await api.revoke(key);
       if (result && result.ok === false) {
-        this.addSystemMessage("Could not revoke that allowed action");
-        showToast("Could not revoke allowed action", "error");
+        this.addSystemMessage(t("activity.revokeFailed"));
+        showToast(t("activity.revokeFailed"), "error");
       } else {
-        this.addSystemMessage("Allowed action revoked");
-        showToast("Allowed action revoked", "success");
+        this.addSystemMessage(t("activity.revoked"));
+        showToast(t("activity.revoked"), "success");
       }
     } catch (error: any) {
       console.error("[Activity] permissions.revoke failed:", error);
@@ -2293,6 +3518,1216 @@ class AIBrowser {
     }, 2000);
   }
 
+  // =====================================================================
+  // Slice 7: safe markdown rendering for assistant messages (DOM only —
+  // text nodes escape everything; no innerHTML, links are https-only)
+  // =====================================================================
+  private renderMarkdownInto(target: HTMLElement, source: string): void {
+    target.textContent = "";
+    const text = (source || "").replace(/\r\n?/g, "\n");
+    const fence = /```([^\n`]*)\n?([\s\S]*?)```/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = fence.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        this.renderMarkdownBlocks(target, text.slice(lastIndex, match.index));
+      }
+      const lang = (match[1] || "").trim().split(/\s+/)[0] || "";
+      const code = (match[2] || "").replace(/\n$/, "");
+      target.appendChild(this.buildCodeBlock(lang, code));
+      lastIndex = fence.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      this.renderMarkdownBlocks(target, text.slice(lastIndex));
+    }
+  }
+
+  private buildCodeBlock(lang: string, code: string): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.className = "md-code";
+
+    const head = document.createElement("div");
+    head.className = "md-code-head";
+
+    const langEl = document.createElement("span");
+    langEl.className = "md-code-lang";
+    langEl.textContent = lang || "code";
+    head.appendChild(langEl);
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "md-copy-btn";
+    copyBtn.textContent = t("chat.copy");
+    copyBtn.addEventListener("click", () => {
+      void this.copyText(code, copyBtn);
+    });
+    head.appendChild(copyBtn);
+    wrap.appendChild(head);
+
+    const pre = document.createElement("pre");
+    pre.className = "md-code-body";
+    const codeEl = document.createElement("code");
+    codeEl.textContent = code;
+    pre.appendChild(codeEl);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  private renderMarkdownBlocks(target: HTMLElement, chunk: string): void {
+    const lines = chunk.split("\n");
+    let i = 0;
+    let paragraph: string[] = [];
+
+    const flushParagraph = (): void => {
+      if (paragraph.length === 0) return;
+      const p = document.createElement("p");
+      p.className = "md-p";
+      this.renderInline(p, paragraph.join("\n"));
+      target.appendChild(p);
+      paragraph = [];
+    };
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        flushParagraph();
+        i += 1;
+        continue;
+      }
+
+      if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+        flushParagraph();
+        const hr = document.createElement("hr");
+        hr.className = "md-hr";
+        target.appendChild(hr);
+        i += 1;
+        continue;
+      }
+
+      const heading = trimmed.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        flushParagraph();
+        const depth = Math.min(6, Math.max(3, heading[1].length + 2));
+        const el = document.createElement(`h${depth}`);
+        el.className = `md-h md-h${depth}`;
+        this.renderInline(el, heading[2].trim());
+        target.appendChild(el);
+        i += 1;
+        continue;
+      }
+
+      if (/^>\s?/.test(trimmed)) {
+        flushParagraph();
+        const quote = document.createElement("blockquote");
+        quote.className = "md-quote";
+        const parts: string[] = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          parts.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        const p = document.createElement("p");
+        p.className = "md-p";
+        this.renderInline(p, parts.join("\n"));
+        quote.appendChild(p);
+        target.appendChild(quote);
+        continue;
+      }
+
+      if (/^\s*[-*+]\s+/.test(line)) {
+        flushParagraph();
+        const list = document.createElement("ul");
+        list.className = "md-list";
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const item = document.createElement("li");
+          this.renderInline(item, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          list.appendChild(item);
+          i += 1;
+        }
+        target.appendChild(list);
+        continue;
+      }
+
+      if (/^\s*\d+[.)]\s+/.test(line)) {
+        flushParagraph();
+        const list = document.createElement("ol");
+        list.className = "md-list";
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+          const item = document.createElement("li");
+          this.renderInline(item, lines[i].replace(/^\s*\d+[.)]\s+/, ""));
+          list.appendChild(item);
+          i += 1;
+        }
+        target.appendChild(list);
+        continue;
+      }
+
+      paragraph.push(line);
+      i += 1;
+    }
+    flushParagraph();
+  }
+
+  private renderInline(target: HTMLElement, text: string): void {
+    const pattern =
+      /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+)/g;
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        target.appendChild(
+          document.createTextNode(text.slice(lastIndex, match.index))
+        );
+      }
+      if (match[1] !== undefined) {
+        const code = document.createElement("code");
+        code.className = "md-inline-code";
+        code.textContent = match[1];
+        target.appendChild(code);
+      } else if (match[2] !== undefined || match[3] !== undefined) {
+        const strong = document.createElement("strong");
+        strong.textContent = match[2] ?? match[3] ?? "";
+        target.appendChild(strong);
+      } else if (match[4] !== undefined || match[5] !== undefined) {
+        const em = document.createElement("em");
+        em.textContent = match[4] ?? match[5] ?? "";
+        target.appendChild(em);
+      } else if (match[6] !== undefined && match[7] !== undefined) {
+        target.appendChild(this.buildLink(match[7], match[6]));
+      } else if (match[8] !== undefined) {
+        let raw = match[8];
+        let trailing = "";
+        while (/[.,;:!?)]$/.test(raw) && raw.length > 0) {
+          trailing = raw.slice(-1) + trailing;
+          raw = raw.slice(0, -1);
+        }
+        if (/^https?:\/\//i.test(raw)) {
+          target.appendChild(this.buildLink(raw, raw));
+        } else {
+          target.appendChild(document.createTextNode(raw));
+        }
+        if (trailing) target.appendChild(document.createTextNode(trailing));
+      }
+      lastIndex = pattern.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      target.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  /**
+   * https-only anchor: clicks open the user's browser via open-external.
+   */
+  private buildLink(href: string, label: string): HTMLElement {
+    const anchor = document.createElement("a");
+    anchor.className = "md-link";
+    anchor.textContent = label || href;
+    const safeHref = /^https?:\/\//i.test(href.trim()) ? href.trim() : "";
+    if (!safeHref) return anchor;
+    anchor.href = safeHref;
+    anchor.rel = "noopener noreferrer";
+    anchor.target = "_blank";
+    anchor.title = safeHref;
+    anchor.addEventListener("click", (event) => {
+      event.preventDefault();
+      bridgeOpenExternal(safeHref);
+    });
+    return anchor;
+  }
+
+  // =====================================================================
+  // Slice 7: clipboard copy, message actions (Copy / Regenerate / Delete)
+  // =====================================================================
+  private async copyText(
+    text: string,
+    button?: HTMLElement | null
+  ): Promise<void> {
+    let copied = false;
+    try {
+      if (
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (error) {
+      console.error("[Copy] clipboard write failed:", error);
+    }
+    if (!copied) {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        copied = document.execCommand("copy");
+      } catch (error) {
+        console.error("[Copy] fallback failed:", error);
+      }
+      if (area.parentNode) area.parentNode.removeChild(area);
+    }
+    if (button) {
+      const previous = button.textContent ?? "";
+      button.textContent = copied ? "✓" : "✕";
+      window.setTimeout(() => {
+        button.textContent = previous;
+      }, 1400);
+    }
+    showToast(
+      copied ? t("chat.copied") : t("chat.copyFailed"),
+      copied ? "success" : "error"
+    );
+  }
+
+  private bindMessageMeta(el: HTMLElement | null, message: Message): void {
+    if (!el) return;
+    this.messageMeta.set(el, message);
+  }
+
+  private buildMessageActions(
+    role: "user" | "assistant" | "system",
+    content: string,
+    messageEl: HTMLElement
+  ): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "message-actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "message-action-btn";
+    copyBtn.dataset.action = "copy";
+    copyBtn.textContent = `📋 ${t("chat.copy")}`;
+    copyBtn.title = t("chat.copy");
+    copyBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void this.copyText(content);
+    });
+    row.appendChild(copyBtn);
+
+    if (role === "assistant") {
+      const regenBtn = document.createElement("button");
+      regenBtn.type = "button";
+      regenBtn.className = "message-action-btn";
+      regenBtn.dataset.action = "regenerate";
+      regenBtn.textContent = `🔄 ${t("chat.regenerate")}`;
+      regenBtn.title = t("chat.regenerate");
+      regenBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void this.sendMessage({ regenerateEl: messageEl });
+      });
+      row.appendChild(regenBtn);
+    }
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "message-action-btn danger";
+    deleteBtn.dataset.action = "delete";
+    deleteBtn.textContent = `🗑 ${t("chat.delete")}`;
+    deleteBtn.title = t("chat.delete");
+    deleteBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      this.deleteMessageEl(messageEl);
+    });
+    row.appendChild(deleteBtn);
+
+    return row;
+  }
+
+  /**
+   * Delete one rendered message: drop it from the DOM and from the saved
+   * transcript, then persist when this conversation is already saved.
+   */
+  private deleteMessageEl(el: HTMLElement): void {
+    if (!el || el === this.liveAssistantEl) return;
+    const meta = this.messageMeta.get(el);
+    if (meta) {
+      this.transcript = this.transcript.filter((m) => m !== meta);
+    }
+    if (el.parentNode) el.parentNode.removeChild(el);
+    this.updatePromptChips();
+    if (this.currentConversationId) {
+      void this.persistConversation();
+    }
+  }
+
+  // =====================================================================
+  // Slice 7: prompt chips (empty state), help modal, keyboard shortcuts
+  // =====================================================================
+  private setupChatPolishUI(): void {
+    this.setupPromptChips();
+    this.setupHelpModal();
+  }
+
+  private setupPromptChips(): void {
+    const container = document.getElementById("prompt-chips");
+    if (!container) return;
+    container.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement | null;
+      const chip = target ? (target.closest(".prompt-chip") as HTMLElement | null) : null;
+      if (!chip) return;
+      const prompt = (chip.textContent || chip.dataset.prompt || "").trim();
+      if (!prompt) return;
+      const input = document.getElementById("chat-input") as HTMLTextAreaElement | null;
+      if (input) input.value = prompt;
+      void this.sendMessage();
+    });
+    this.renderPromptChips();
+  }
+
+  private renderPromptChips(): void {
+    const container = document.getElementById("prompt-chips");
+    if (!container) return;
+    container.textContent = "";
+    const chips: Array<{ key: string; prompt: string }> = [
+      { key: "chip.summarize", prompt: "Summarize this page" },
+      { key: "chip.tab", prompt: "What's on this tab?" },
+      { key: "chip.selection", prompt: "Explain my selection" },
+      { key: "chip.tabs", prompt: "Compare open tabs" },
+    ];
+    for (const chip of chips) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "prompt-chip";
+      btn.dataset.prompt = chip.prompt;
+      btn.textContent = t(chip.key);
+      container.appendChild(btn);
+    }
+    this.updatePromptChips();
+  }
+
+  private updatePromptChips(): void {
+    const container = document.getElementById("prompt-chips");
+    if (!container) return;
+    const hasTurn = !!document.querySelector(
+      "#chat-messages .message.user, #chat-messages .message.assistant"
+    );
+    container.style.display = hasTurn ? "none" : "flex";
+  }
+
+  private isTypingTarget(target: EventTarget | null): boolean {
+    if (!target || !(target instanceof Element)) return false;
+    const tag = target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (target instanceof HTMLElement && target.isContentEditable) return true;
+    return !!target.closest("textarea, input, select, [contenteditable='true']");
+  }
+
+  private isHelpOpen(): boolean {
+    const modal = document.getElementById("help-modal");
+    return !!modal && modal.style.display !== "none";
+  }
+
+  private toggleHelpModal(open: boolean): void {
+    const modal = document.getElementById("help-modal");
+    if (!modal) return;
+    modal.style.display = open ? "flex" : "none";
+    if (open) {
+      const close = document.getElementById("help-close-btn");
+      if (close) close.focus();
+    }
+  }
+
+  private setupHelpModal(): void {
+    document.getElementById("help-btn")?.addEventListener("click", () => {
+      this.toggleHelpModal(!this.isHelpOpen());
+    });
+    document.getElementById("help-close-btn")?.addEventListener("click", () => {
+      this.toggleHelpModal(false);
+    });
+    const modal = document.getElementById("help-modal");
+    modal?.addEventListener("mousedown", (event) => {
+      if (event.target === modal) this.toggleHelpModal(false);
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        if (this.isHelpOpen()) {
+          this.toggleHelpModal(false);
+          event.preventDefault();
+          return;
+        }
+        const onboarding = document.getElementById("onboarding-overlay");
+        if (onboarding && onboarding.style.display !== "none") {
+          this.closeOnboarding(false);
+          return;
+        }
+        if (this.isProcessing) this.interruptCurrentOperation();
+        return;
+      }
+      if (event.key !== "?") return;
+      const target = event.target as HTMLElement | null;
+      if (this.isTypingTarget(target)) return;
+      const onboarding = document.getElementById("onboarding-overlay");
+      if (onboarding && onboarding.style.display !== "none") return;
+      event.preventDefault();
+      this.toggleHelpModal(true);
+    });
+  }
+
+  // =====================================================================
+  // Slice 7: EN/PT language (ai-lang, data-i18n map on load + switch)
+  // =====================================================================
+  private loadLanguage(): void {
+    const saved = localStorage.getItem("ai-lang");
+    if (isLang(saved)) {
+      this.lang = saved;
+    } else {
+      const nav = (navigator.language || "en").toLowerCase();
+      this.lang = nav.indexOf("pt") === 0 ? "pt" : "en";
+    }
+    currentLang = this.lang;
+  }
+
+  private setupLanguageUI(): void {
+    const select = document.getElementById("lang-select") as HTMLSelectElement | null;
+    if (select) {
+      select.value = this.lang;
+      select.addEventListener("change", () => {
+        const value: string = select.value;
+        const next: Lang = isLang(value) ? value : "en";
+        this.setLanguage(next);
+      });
+    }
+    this.applyLanguage();
+  }
+
+  private setLanguage(lang: Lang): void {
+    this.lang = lang;
+    currentLang = lang;
+    localStorage.setItem("ai-lang", lang);
+    this.applyLanguage();
+    showToast(t("language.saved"), "success");
+  }
+
+  private applyLanguage(): void {
+    document.documentElement.lang = this.lang === "pt" ? "pt" : "en";
+    const table = I18N[this.lang] || I18N.en;
+    const lookup = (key: string | null): string | null => {
+      if (!key) return null;
+      return table[key] ?? I18N.en[key] ?? null;
+    };
+    document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => {
+      const value = lookup(el.getAttribute("data-i18n"));
+      if (value !== null) el.textContent = value;
+    });
+    document.querySelectorAll<HTMLElement>("[data-i18n-placeholder]").forEach((el) => {
+      const value = lookup(el.getAttribute("data-i18n-placeholder"));
+      if (value !== null) el.setAttribute("placeholder", value);
+    });
+    document.querySelectorAll<HTMLElement>("[data-i18n-title]").forEach((el) => {
+      const value = lookup(el.getAttribute("data-i18n-title"));
+      if (value !== null) el.setAttribute("title", value);
+    });
+    document.querySelectorAll<HTMLElement>("[data-i18n-aria-label]").forEach((el) => {
+      const value = lookup(el.getAttribute("data-i18n-aria-label"));
+      if (value !== null) el.setAttribute("aria-label", value);
+    });
+    this.applySidebarLayout(false);
+    this.renderPromptChips();
+    this.renderDownloadsList();
+  }
+
+  // =====================================================================
+  // Slice 7: update banner
+  // =====================================================================
+  private setupUpdateBanner(): void {
+    const banner = document.getElementById("update-banner");
+    if (!banner) return;
+    document.getElementById("update-banner-link")?.addEventListener("click", () => {
+      const url = banner.dataset.url || "";
+      if (url) bridgeOpenExternal(url);
+    });
+    document.getElementById("update-banner-dismiss")?.addEventListener("click", () => {
+      const latest = banner.dataset.latest || "";
+      if (latest) localStorage.setItem("ai-update-dismissed", latest);
+      banner.style.display = "none";
+    });
+    void this.checkForUpdates();
+  }
+
+  private async checkForUpdates(): Promise<void> {
+    const banner = document.getElementById("update-banner");
+    if (!banner) return;
+    const result = await bridgeUpdateCheck();
+    if (!result || result.available !== true) return;
+    const latest = typeof result.latest === "string" ? result.latest.trim() : "";
+    if (!latest) return;
+    if (localStorage.getItem("ai-update-dismissed") === latest) return;
+    const url = typeof result.url === "string" ? result.url.trim() : "";
+    banner.dataset.url = url;
+    banner.dataset.latest = latest;
+    const link = document.getElementById("update-banner-link");
+    if (link) {
+      link.textContent = `v${latest.replace(/^v/i, "")} ${t("update.available")}`;
+    }
+    banner.style.display = "flex";
+  }
+
+  // =====================================================================
+  // Slice 7: Privacy card (clear browsing data, downloads, tab sleep)
+  // =====================================================================
+  private setupPrivacyUI(): void {
+    document
+      .getElementById("clear-browsing-data-btn")
+      ?.addEventListener("click", () => {
+        void this.clearBrowsingData();
+      });
+    document
+      .getElementById("downloads-clear-btn")
+      ?.addEventListener("click", () => {
+        bridgeDownloadsClear();
+        this.downloads = [];
+        this.renderDownloadsList();
+      });
+
+    const list = document.getElementById("downloads-list");
+    list?.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement | null;
+      const btn = target
+        ? (target.closest(".download-action") as HTMLElement | null)
+        : null;
+      if (!btn) return;
+      const id = btn.dataset.id || "";
+      const action = btn.dataset.action || "";
+      if (!id) return;
+      if (action === "open") {
+        bridgeDownloadAction(["open", "downloadOpen", "download-open"], id);
+      } else if (action === "cancel") {
+        bridgeDownloadAction(["cancel", "downloadCancel", "download-cancel"], id);
+      }
+    });
+
+    if (!this.downloadsSubscribed) {
+      this.downloadsSubscribed = bridgeOnDownloadsUpdated((records) => {
+        this.downloads = records;
+        this.renderDownloadsList();
+      });
+    }
+    void this.refreshDownloads();
+    this.renderDownloadsList();
+
+    const sleepSelect = document.getElementById(
+      "tab-sleep-select"
+    ) as HTMLSelectElement | null;
+    if (sleepSelect) {
+      const saved = parseInt(localStorage.getItem("ai-tab-sleep") || "0", 10);
+      sleepSelect.value = String(Number.isFinite(saved) ? saved : 0);
+      sleepSelect.addEventListener("change", () => {
+        const minutes = parseInt(sleepSelect.value, 10);
+        const safe = Number.isFinite(minutes) && minutes >= 0 ? minutes : 0;
+        localStorage.setItem("ai-tab-sleep", String(safe));
+        void bridgeTabSleepSet(safe);
+      });
+      // Ask main for its current value (it owns the real state).
+      void bridgeTabSleepGet().then((result) => {
+        const minutes = result && typeof result.minutes === "number"
+          ? result.minutes
+          : null;
+        if (minutes === null || !Number.isFinite(minutes) || minutes < 0) return;
+        localStorage.setItem("ai-tab-sleep", String(minutes));
+        let known = false;
+        for (let i = 0; i < sleepSelect.options.length; i += 1) {
+          if (sleepSelect.options[i].value === String(minutes)) known = true;
+        }
+        if (known) sleepSelect.value = String(minutes);
+      });
+    }
+  }
+
+  private async refreshDownloads(): Promise<void> {
+    const records = await bridgeDownloadsList();
+    if (records === null) {
+      this.renderDownloadsList();
+      return;
+    }
+    this.downloads = records;
+    this.renderDownloadsList();
+  }
+
+  private async clearBrowsingData(): Promise<void> {
+    const btn = document.getElementById(
+      "clear-browsing-data-btn"
+    ) as HTMLButtonElement | null;
+    if (btn) btn.disabled = true;
+    const result = await bridgeClearBrowsingData("all");
+    if (btn) btn.disabled = false;
+    if (!result) {
+      showToast(t("privacy.unavailable"), "error");
+      return;
+    }
+    showToast(t("privacy.cleared"), "success");
+    this.addSystemMessage(t("privacy.cleared"));
+  }
+
+  private renderDownloadsList(): void {
+    const container = document.getElementById("downloads-list");
+    if (!container) return;
+    container.textContent = "";
+    if (this.downloads.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "downloads-empty";
+      empty.textContent = t("settings.downloadsEmpty");
+      container.appendChild(empty);
+      return;
+    }
+    for (const item of this.downloads) {
+      const row = document.createElement("div");
+      row.className = "download-item";
+      row.dataset.id = item.id;
+
+      const info = document.createElement("div");
+      info.className = "download-info";
+
+      const name = document.createElement("div");
+      name.className = "download-name";
+      name.textContent = item.filename;
+      name.title = item.filename;
+      info.appendChild(name);
+
+      const meta = document.createElement("div");
+      meta.className = "download-meta";
+      meta.textContent = this.describeDownload(item);
+      info.appendChild(meta);
+      row.appendChild(info);
+
+      if (item.state === "progressing") {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-secondary download-action";
+        cancelBtn.dataset.id = item.id;
+        cancelBtn.dataset.action = "cancel";
+        cancelBtn.textContent = t("settings.downloadsCancel");
+        row.appendChild(cancelBtn);
+      } else if (item.state === "completed" && item.path) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn btn-secondary download-action";
+        openBtn.dataset.id = item.id;
+        openBtn.dataset.action = "open";
+        openBtn.textContent = t("settings.downloadsOpen");
+        row.appendChild(openBtn);
+      }
+
+      container.appendChild(row);
+    }
+  }
+
+  private describeDownload(item: DownloadRecord): string {
+    const state = item.state || "";
+    const stateLabel =
+      state === "completed"
+        ? "✓ Done"
+        : state === "progressing"
+        ? "Downloading…"
+        : state === "cancelled"
+        ? "Cancelled"
+        : state === "interrupted"
+        ? "Interrupted"
+        : state || "Unknown";
+    const parts = [stateLabel];
+    const received =
+      typeof item.receivedBytes === "number" ? item.receivedBytes : undefined;
+    const total =
+      typeof item.totalBytes === "number" && item.totalBytes > 0
+        ? item.totalBytes
+        : undefined;
+    if (received !== undefined) {
+      parts.push(
+        total
+          ? `${this.formatBytes(received)} / ${this.formatBytes(total)}`
+          : this.formatBytes(received)
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  private formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  }
+
+  // =====================================================================
+  // Slice 7: onboarding wizard + Hermes connect test
+  // =====================================================================
+  private setupOnboardingUI(): void {
+    const themeSelect = document.getElementById(
+      "ob-theme"
+    ) as HTMLSelectElement | null;
+    themeSelect?.addEventListener("change", () => {
+      const value: string = themeSelect.value;
+      this.applyTheme(
+        isThemeName(value) ? value : DEFAULT_THEME,
+        false
+      );
+    });
+
+    document
+      .querySelectorAll<HTMLElement>("#ob-provider-cards .ob-provider-card")
+      .forEach((card) => {
+        card.addEventListener("click", () => {
+          const provider = card.dataset.provider;
+          if (
+            provider === "lmstudio" ||
+            provider === "anthropic" ||
+            provider === "hermes"
+          ) {
+            this.selectOnboardingProvider(provider);
+          }
+        });
+      });
+
+    document
+      .getElementById("ob-lmstudio-detect")
+      ?.addEventListener("click", () => {
+        void this.detectLmStudio();
+      });
+    document.getElementById("ob-hermes-test")?.addEventListener("click", () => {
+      void this.testHermesConnect("ob");
+    });
+    document.getElementById("hermes-connect-btn")?.addEventListener("click", () => {
+      void this.testHermesConnect("settings");
+    });
+    document.getElementById("ob-next-1")?.addEventListener("click", () => {
+      this.showOnboardingStep(1);
+    });
+    document.getElementById("ob-back-2")?.addEventListener("click", () => {
+      this.showOnboardingStep(0);
+    });
+    document.getElementById("ob-next-2")?.addEventListener("click", () => {
+      this.showOnboardingStep(2);
+    });
+    document.getElementById("ob-back-3")?.addEventListener("click", () => {
+      this.showOnboardingStep(1);
+    });
+    document.getElementById("ob-finish-btn")?.addEventListener("click", () => {
+      void this.finishOnboarding();
+    });
+    document.getElementById("ob-skip-btn")?.addEventListener("click", () => {
+      localStorage.setItem("ai-onboarded", "1");
+      this.closeOnboarding(false);
+    });
+    document.getElementById("run-setup-btn")?.addEventListener("click", () => {
+      this.openOnboarding();
+    });
+
+    const overlay = document.getElementById("onboarding-overlay");
+    overlay?.addEventListener("mousedown", (event) => {
+      if (event.target === overlay) this.closeOnboarding(false);
+    });
+
+    if (localStorage.getItem("ai-onboarded") !== "1") {
+      this.openOnboarding();
+    }
+  }
+
+  private openOnboarding(): void {
+    const overlay = document.getElementById("onboarding-overlay");
+    if (!overlay) return;
+    this.prefillOnboarding();
+    overlay.style.display = "flex";
+    this.showOnboardingStep(0);
+  }
+
+  private closeOnboarding(completed: boolean): void {
+    const overlay = document.getElementById("onboarding-overlay");
+    if (overlay) overlay.style.display = "none";
+    if (completed) localStorage.setItem("ai-onboarded", "1");
+  }
+
+  private prefillOnboarding(): void {
+    const themeSelect = document.getElementById(
+      "ob-theme"
+    ) as HTMLSelectElement | null;
+    if (themeSelect) themeSelect.value = this.theme;
+
+    const urlInput = document.getElementById(
+      "ob-lmstudio-url"
+    ) as HTMLInputElement | null;
+    if (urlInput) {
+      const savedEndpoint = this.settings.apiEndpoint || "";
+      // The built-in default points at localhost; prefer 127.0.0.1 in the
+      // wizard so LM Studio's IPv4-only server is always reached.
+      const normalized =
+        savedEndpoint === "http://localhost:1234/v1/chat/completions" ||
+        !savedEndpoint
+          ? "http://127.0.0.1:1234/v1/chat/completions"
+          : savedEndpoint;
+      urlInput.value = normalized;
+    }
+    const modelSelect = document.getElementById(
+      "ob-lmstudio-model"
+    ) as HTMLSelectElement | null;
+    if (modelSelect) modelSelect.textContent = "";
+    const modelGroup = document.getElementById("ob-lmstudio-model-group");
+    if (modelGroup) modelGroup.style.display = "none";
+    const lmStatus = document.getElementById("ob-lmstudio-status");
+    if (lmStatus) lmStatus.style.display = "none";
+
+    const anthropicKey = document.getElementById(
+      "ob-anthropic-key"
+    ) as HTMLInputElement | null;
+    if (anthropicKey) anthropicKey.value = this.settings.anthropicApiKey || "";
+    const anthropicModel = document.getElementById(
+      "ob-anthropic-model"
+    ) as HTMLInputElement | null;
+    if (anthropicModel) {
+      anthropicModel.value =
+        this.settings.anthropicModel || "claude-3-5-sonnet-20241022";
+    }
+
+    const hermesUrl = document.getElementById(
+      "ob-hermes-url"
+    ) as HTMLInputElement | null;
+    if (hermesUrl) {
+      hermesUrl.value = this.settings.hermesBaseUrl || "http://127.0.0.1:8642/v1";
+    }
+    const hermesKey = document.getElementById(
+      "ob-hermes-key"
+    ) as HTMLInputElement | null;
+    if (hermesKey) hermesKey.value = "";
+    const hermesProfile = document.getElementById(
+      "ob-hermes-profile"
+    ) as HTMLInputElement | null;
+    if (hermesProfile) hermesProfile.value = this.settings.hermesProfile || "";
+    const hermesResult = document.getElementById("ob-hermes-result");
+    if (hermesResult) hermesResult.style.display = "none";
+
+    this.selectOnboardingProvider(this.settings.provider);
+  }
+
+  private selectOnboardingProvider(provider: AISettings["provider"]): void {
+    this.onboardingProvider = provider;
+    document
+      .querySelectorAll<HTMLElement>("#ob-provider-cards .ob-provider-card")
+      .forEach((card) => {
+        const selected = card.dataset.provider === provider;
+        card.classList.toggle("selected", selected);
+        card.setAttribute("aria-pressed", selected ? "true" : "false");
+      });
+    const panels: Record<AISettings["provider"], string> = {
+      lmstudio: "ob-lmstudio",
+      anthropic: "ob-anthropic",
+      hermes: "ob-hermes",
+    };
+    const keys: Array<AISettings["provider"]> = [
+      "lmstudio",
+      "anthropic",
+      "hermes",
+    ];
+    keys.forEach((key) => {
+      const panel = document.getElementById(panels[key]);
+      if (panel) panel.style.display = key === provider ? "block" : "none";
+    });
+  }
+
+  private showOnboardingStep(step: number): void {
+    this.onboardingStep = Math.max(0, Math.min(2, step));
+    for (let i = 0; i < 3; i += 1) {
+      const panel = document.getElementById(`ob-step-${i + 1}`);
+      if (panel) {
+        panel.style.display = i === this.onboardingStep ? "block" : "none";
+      }
+    }
+    document
+      .querySelectorAll<HTMLElement>("#ob-dots .ob-dot")
+      .forEach((dot, index) => {
+        dot.classList.toggle("active", index === this.onboardingStep);
+        dot.classList.toggle("done", index < this.onboardingStep);
+      });
+    if (this.onboardingStep === 2) this.renderOnboardingSummary();
+  }
+
+  private renderOnboardingSummary(): void {
+    const el = document.getElementById("ob-summary");
+    if (!el) return;
+    const provider = this.onboardingProvider || this.settings.provider;
+    let detail = "";
+    if (provider === "lmstudio") {
+      const urlInput = document.getElementById(
+        "ob-lmstudio-url"
+      ) as HTMLInputElement | null;
+      const modelSelect = document.getElementById(
+        "ob-lmstudio-model"
+      ) as HTMLSelectElement | null;
+      const url = (urlInput?.value || "").trim() || this.settings.apiEndpoint;
+      const model =
+        (modelSelect?.value || "").trim() || this.settings.modelName;
+      detail = `LM Studio — ${model} @ ${url}`;
+    } else if (provider === "anthropic") {
+      const modelInput = document.getElementById(
+        "ob-anthropic-model"
+      ) as HTMLInputElement | null;
+      const model =
+        (modelInput?.value || "").trim() || "claude-3-5-sonnet-20241022";
+      detail = `Anthropic — ${model}`;
+    } else {
+      const urlInput = document.getElementById(
+        "ob-hermes-url"
+      ) as HTMLInputElement | null;
+      const profileInput = document.getElementById(
+        "ob-hermes-profile"
+      ) as HTMLInputElement | null;
+      const url = (urlInput?.value || "").trim() || "http://127.0.0.1:8642/v1";
+      const profile = (profileInput?.value || "").trim();
+      detail = `Hermes — ${url}${profile ? ` (${profile})` : ""}`;
+    }
+    el.textContent = `${t("ob.finishLead")}\n${detail}`;
+  }
+
+  private async detectLmStudio(): Promise<void> {
+    const status = document.getElementById("ob-lmstudio-status");
+    const btn = document.getElementById(
+      "ob-lmstudio-detect"
+    ) as HTMLButtonElement | null;
+    const paint = (state: "pending" | "ok" | "error", message: string): void => {
+      if (!status) return;
+      status.style.display = "block";
+      status.dataset.state = state;
+      status.textContent = message;
+    };
+
+    paint("pending", t("ob.detectPending"));
+    if (btn) btn.disabled = true;
+    const result = await bridgeLmStudioDetect();
+    if (btn) btn.disabled = false;
+
+    if (!result) {
+      paint("error", t("ob.detectUnavailable"));
+      return;
+    }
+    if (!result.reachable) {
+      paint(
+        "error",
+        `${t("ob.detectUnreachable")}${
+          result.error ? ` (${result.error})` : ""
+        }`
+      );
+      return;
+    }
+
+    const models = Array.isArray(result.models)
+      ? result.models.filter(
+          (model): model is string => typeof model === "string" && model.length > 0
+        )
+      : [];
+    const select = document.getElementById(
+      "ob-lmstudio-model"
+    ) as HTMLSelectElement | null;
+    const group = document.getElementById("ob-lmstudio-model-group");
+    if (models.length > 0 && select) {
+      select.textContent = "";
+      for (const model of models) {
+        const option = document.createElement("option");
+        option.value = model;
+        option.textContent = model;
+        select.appendChild(option);
+      }
+      if (group) group.style.display = "block";
+      paint(
+        "ok",
+        models.length === 1
+          ? t("ob.detectFoundOne")
+          : t("ob.detectFoundMany").replace("{n}", String(models.length))
+      );
+    } else {
+      if (group) group.style.display = "none";
+      paint("error", t("ob.detectNoModel"));
+    }
+
+    const urlInput = document.getElementById(
+      "ob-lmstudio-url"
+    ) as HTMLInputElement | null;
+    if (urlInput) {
+      const current = urlInput.value.trim();
+      const detectedBase =
+        typeof result.baseUrl === "string" ? result.baseUrl.trim() : "";
+      const isBuiltinDefault =
+        !current ||
+        current === "http://localhost:1234/v1/chat/completions" ||
+        current === "http://127.0.0.1:1234/v1/chat/completions";
+      if (detectedBase && /^https?:\/\//i.test(detectedBase) && isBuiltinDefault) {
+        const trimmed = detectedBase.replace(/\/+$/, "");
+        urlInput.value = /\/v1$/.test(trimmed)
+          ? `${trimmed}/chat/completions`
+          : `${trimmed}/v1/chat/completions`;
+      } else if (!current) {
+        urlInput.value = "http://127.0.0.1:1234/v1/chat/completions";
+      }
+    }
+  }
+
+  /**
+   * Test a Hermes gateway from Settings (#hermes-connect-btn) or the wizard
+   * (#ob-hermes-test) using the current field values.
+   */
+  private async testHermesConnect(target: "settings" | "ob"): Promise<void> {
+    let baseUrl = "";
+    let apiKey = "";
+    let profile = "";
+    let model = "";
+    let resultEl: HTMLElement | null = null;
+    let button: HTMLButtonElement | null = null;
+
+    if (target === "ob") {
+      baseUrl =
+        (
+          document.getElementById("ob-hermes-url") as HTMLInputElement | null
+        )?.value.trim() || "";
+      apiKey =
+        (
+          document.getElementById("ob-hermes-key") as HTMLInputElement | null
+        )?.value.trim() || "";
+      profile =
+        (
+          document.getElementById("ob-hermes-profile") as HTMLInputElement | null
+        )?.value.trim() || "";
+      resultEl = document.getElementById("ob-hermes-result");
+      button = document.getElementById(
+        "ob-hermes-test"
+      ) as HTMLButtonElement | null;
+    } else {
+      baseUrl =
+        (
+          document.getElementById("hermes-base-url") as HTMLInputElement | null
+        )?.value.trim() ||
+        this.settings.hermesBaseUrl ||
+        "";
+      apiKey =
+        (
+          document.getElementById("hermes-api-key") as HTMLInputElement | null
+        )?.value.trim() || "";
+      profile =
+        (
+          document.getElementById("hermes-profile") as HTMLInputElement | null
+        )?.value.trim() || "";
+      model =
+        (
+          document.getElementById("hermes-model") as HTMLInputElement | null
+        )?.value.trim() || "";
+      resultEl = document.getElementById("hermes-connect-result");
+      button = document.getElementById(
+        "hermes-connect-btn"
+      ) as HTMLButtonElement | null;
+    }
+
+    if (!resultEl) return;
+    const paint = (
+      state: "pending" | "ok" | "error",
+      message: string,
+      hint?: string
+    ): void => {
+      resultEl!.style.display = "block";
+      resultEl!.dataset.state = state;
+      resultEl!.textContent = "";
+      const line = document.createElement("div");
+      line.textContent = message;
+      resultEl!.appendChild(line);
+      if (hint) {
+        const hintEl = document.createElement("small");
+        hintEl.className = "connect-hint";
+        hintEl.textContent = hint;
+        resultEl!.appendChild(hintEl);
+      }
+    };
+
+    if (!baseUrl) {
+      paint("error", t("ob.urlNeeded"), t("ob.urlNeededHint"));
+      return;
+    }
+
+    paint("pending", t("ob.connecting"));
+    if (button) button.disabled = true;
+    const args: HermesConnectArgs = { baseUrl };
+    if (apiKey) args.apiKey = apiKey;
+    if (profile) args.profile = profile;
+    if (model) args.model = model;
+    const result = await bridgeHermesConnectTest(args);
+    if (button) button.disabled = false;
+
+    if (!result) {
+      paint("error", t("ob.testUnavailable"), t("ob.testUnavailableHint"));
+      return;
+    }
+    if (result.ok) {
+      const latency =
+        typeof result.latencyMs === "number"
+          ? `${Math.round(result.latencyMs)} ms`
+          : "";
+      const reply =
+        typeof result.reply === "string" && result.reply.trim()
+          ? ` — “${result.reply.trim().slice(0, 60)}”`
+          : "";
+      paint("ok", `${t("ob.connected")}${latency ? ` in ${latency}` : ""}${reply}`);
+      return;
+    }
+    const err = result.error || {};
+    paint(
+      "error",
+      `✗ ${err.message || t("ob.connectFailed")}`,
+      err.hint || undefined
+    );
+  }
+
+  private async finishOnboarding(): Promise<void> {
+    const provider = this.onboardingProvider || this.settings.provider;
+    this.settings.provider = provider;
+
+    if (provider === "lmstudio") {
+      const url = (
+        document.getElementById("ob-lmstudio-url") as HTMLInputElement | null
+      )?.value.trim();
+      if (url) this.settings.apiEndpoint = url;
+      const model = (
+        document.getElementById("ob-lmstudio-model") as HTMLSelectElement | null
+      )?.value.trim();
+      if (model) this.settings.modelName = model;
+      else if (!this.settings.modelName) this.settings.modelName = "local-model";
+    } else if (provider === "anthropic") {
+      const key = (
+        document.getElementById("ob-anthropic-key") as HTMLInputElement | null
+      )?.value.trim();
+      if (key) this.settings.anthropicApiKey = key;
+      const model = (
+        document.getElementById("ob-anthropic-model") as HTMLInputElement | null
+      )?.value.trim();
+      if (model) this.settings.anthropicModel = model;
+    } else if (provider === "hermes") {
+      const url = (
+        document.getElementById("ob-hermes-url") as HTMLInputElement | null
+      )?.value.trim();
+      if (url) this.settings.hermesBaseUrl = url;
+      const profile = (
+        document.getElementById("ob-hermes-profile") as HTMLInputElement | null
+      )?.value.trim();
+      this.settings.hermesProfile = profile || "";
+      if (this.settings.maxTokens === 512) this.settings.maxTokens = 4096;
+      const key = (
+        document.getElementById("ob-hermes-key") as HTMLInputElement | null
+      )?.value.trim();
+      if (key) {
+        try {
+          await window.electronAPI.hermes.setKey(key);
+        } catch (error) {
+          console.error("[Onboarding] Failed to save Hermes key:", error);
+          showToast("Could not save the Hermes key", "error");
+        }
+      }
+    }
+
+    this.saveSettings();
+    this.updateSettingsUI();
+    this.closeOnboarding(true);
+    showToast(t("ob.complete"), "success");
+  }
+
   /**
    * Get current page context
    */
@@ -2372,32 +4807,94 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
   }
 
   /**
-   * Send a message to the AI
+   * Send a message to the AI.
+   * Slice 7: optional regenerate/retry modes re-send the last user question
+   * without duplicating user turns, and failures render a friendly error card.
    */
-  private async sendMessage() {
+  private async sendMessage(options?: {
+    regenerateEl?: HTMLElement;
+    retry?: boolean;
+  }): Promise<void> {
     const chatInput = document.getElementById(
       "chat-input"
     ) as HTMLTextAreaElement;
-    const userMessage = chatInput.value.trim();
+    const isRegenerate = !!(options && options.regenerateEl);
+    const isRetry = !isRegenerate && !!(options && options.retry);
+    const isResend = isRegenerate || isRetry;
+
+    let userMessage = "";
+    if (isResend) {
+      const lastUser = [...this.transcript]
+        .reverse()
+        .find((m) => m.role === "user");
+      userMessage = (lastUser ? lastUser.content : this.lastUserMessageText).trim();
+      if (!userMessage) {
+        showToast(t("error.noRetry"), "info");
+        return;
+      }
+    } else {
+      userMessage = chatInput.value.trim();
+    }
 
     if (!userMessage || this.isProcessing) return;
 
-    chatInput.value = "";
+    let poppedUserTurn: Message | null = null;
+
+    if (isRegenerate && options && options.regenerateEl) {
+      const messageEl = options.regenerateEl;
+      const meta = this.messageMeta.get(messageEl);
+      if (meta && meta.role === "assistant") {
+        this.transcript = this.transcript.filter((m) => m !== meta);
+      }
+      this.removeMessageElement(messageEl);
+      this.dropTrailingAssistantMessage();
+    } else if (isRetry) {
+      const last = this.transcript[this.transcript.length - 1];
+      if (last && last.role === "user" && last.content === userMessage) {
+        poppedUserTurn = this.transcript.pop() ?? null;
+      }
+    } else {
+      chatInput.value = "";
+    }
+
     this.isProcessing = true;
     this.showInterruptButton();
     this.agentStopped = false;
     this.agentRunId++;
     const runId = this.agentRunId;
 
-    // Build context-aware prompt
-    const prompt = await this.buildContextPrompt(userMessage);
-
-    // Add user message to UI
-    this.addMessage("user", userMessage);
-
-    // Add message to conversation history
-    this.messages.push({ role: "user", content: prompt });
-    this.transcript.push({ role: "user", content: userMessage });
+    if (!isResend) {
+      // Build context-aware prompt
+      const prompt = await this.buildContextPrompt(userMessage);
+      // Add user message to UI
+      const userEl = this.addMessage("user", userMessage);
+      // Add message to conversation history
+      this.messages.push({ role: "user", content: prompt });
+      const userTurn: Message = { role: "user", content: userMessage };
+      this.transcript.push(userTurn);
+      this.bindMessageMeta(userEl, userTurn);
+    } else {
+      // Re-sending an existing question must keep exactly one user turn.
+      if (poppedUserTurn) {
+        this.transcript.push(poppedUserTurn);
+      } else {
+        const lastTurn = this.transcript[this.transcript.length - 1];
+        if (!lastTurn || lastTurn.role !== "user") {
+          const userTurn: Message = { role: "user", content: userMessage };
+          this.transcript.push(userTurn);
+          const bubble = document.querySelector(
+            "#chat-messages .message.user:last-of-type"
+          );
+          if (bubble) this.bindMessageMeta(bubble as HTMLElement, userTurn);
+        }
+      }
+      const lastApi = this.messages[this.messages.length - 1];
+      if (!lastApi || lastApi.role !== "user") {
+        const prompt = await this.buildContextPrompt(userMessage);
+        this.messages.push({ role: "user", content: prompt });
+      }
+    }
+    this.lastUserMessageText = userMessage;
 
     let completedAssistantTurn = false;
 
@@ -2406,9 +4903,11 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       const response = await this.callAI(this.messages);
 
       // Add assistant response to UI and history
-      this.addMessage("assistant", response);
+      const assistantEl = this.addMessage("assistant", response);
       this.messages.push({ role: "assistant", content: response });
-      this.transcript.push({ role: "assistant", content: response });
+      const assistantTurn: Message = { role: "assistant", content: response };
+      this.transcript.push(assistantTurn);
+      this.bindMessageMeta(assistantEl, assistantTurn);
       completedAssistantTurn = true;
 
       // Agent mode: run the bounded action loop
@@ -2418,12 +4917,11 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
     } catch (error: any) {
       console.error("[AI] Error:", error);
 
-      if (error.name === "AbortError") {
-        this.addSystemMessage("Request interrupted by user");
+      if (error && error.name === "AbortError") {
+        const systemEl = this.addMessage("system", "Request interrupted by user");
+        this.attachFoldedExtrasTo(systemEl);
       } else {
-        this.addSystemMessage(
-          `Error: ${error.message || "Failed to get AI response"}`
-        );
+        this.addErrorMessage(error);
       }
     } finally {
       this.isProcessing = false;
@@ -2432,6 +4930,100 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
         await this.persistConversation();
       }
     }
+  }
+
+  private removeMessageElement(el: HTMLElement): void {
+    if (!el) return;
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }
+
+  /**
+   * Drop a trailing assistant entry from the API history (regenerate).
+   */
+  private dropTrailingAssistantMessage(): void {
+    for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+      const role = this.messages[i].role;
+      if (role === "assistant") {
+        this.messages.splice(i, 1);
+        return;
+      }
+      if (role === "user") return;
+    }
+  }
+
+  private attachFoldedExtrasTo(el: HTMLElement | null): void {
+    if (!el) return;
+    const extras = this.buildExtrasElement();
+    if (extras) el.appendChild(extras);
+  }
+
+  /**
+   * Slice 7: inline friendly error card (icon, plain message, hint, Retry)
+   * instead of a raw `Error: …` system line. Keeps .message/.message-content.
+   */
+  private addErrorMessage(error: unknown): void {
+    const messagesContainer = document.getElementById("chat-messages");
+    if (!messagesContainer) return;
+
+    const info = friendlyError(error);
+
+    const messageDiv = document.createElement("div");
+    messageDiv.className = "message assistant error";
+    messageDiv.dataset.role = "error";
+
+    const contentDiv = document.createElement("div");
+    contentDiv.className = "message-content error-content";
+    contentDiv.setAttribute("role", "alert");
+
+    const head = document.createElement("div");
+    head.className = "error-card-head";
+    const icon = document.createElement("span");
+    icon.className = "error-card-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = "⚠️";
+    head.appendChild(icon);
+    const title = document.createElement("span");
+    title.className = "error-card-title";
+    title.textContent = t("error.title");
+    head.appendChild(title);
+    contentDiv.appendChild(head);
+
+    const messageEl = document.createElement("div");
+    messageEl.className = "error-card-message";
+    messageEl.textContent = info.message;
+    contentDiv.appendChild(messageEl);
+
+    if (info.hint) {
+      const hintEl = document.createElement("div");
+      hintEl.className = "error-card-hint";
+      hintEl.textContent = info.hint;
+      contentDiv.appendChild(hintEl);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "error-card-actions";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn btn-secondary error-retry-btn";
+    retryBtn.textContent = `↻ ${t("error.retry")}`;
+    retryBtn.addEventListener("click", () => {
+      this.removeMessageElement(messageDiv);
+      void this.sendMessage({ retry: true });
+    });
+    actions.appendChild(retryBtn);
+    contentDiv.appendChild(actions);
+
+    messageDiv.appendChild(contentDiv);
+
+    const extras = this.buildExtrasElement();
+    if (extras) messageDiv.appendChild(extras);
+
+    messagesContainer.appendChild(messageDiv);
+    this.updatePromptChips();
+
+    requestAnimationFrame(() => {
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    });
   }
 
   /**
@@ -2466,6 +5058,7 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
     const requestId = `h${Date.now()}-${this.hermesRequestCounter}`;
     this.activeRequestId = requestId;
     this.clearLiveAssistant();
+    this.resetLiveTurn();
 
     try {
       const args: HermesChatArgs = {
@@ -2505,8 +5098,10 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       }
       throw new Error(message);
     } finally {
-      // Drop the temporary streaming bubble before the final addMessage, on
-      // error, or on abort.
+      // Fold the live thinking block + agent activity card into the collapsed
+      // summary that the finished answer (or error card) renders, then drop
+      // the temporary streaming bubble before the final addMessage.
+      this.foldLiveExtras();
       this.clearLiveAssistant();
       if (this.activeRequestId === requestId) {
         this.activeRequestId = null;
@@ -2866,9 +5461,14 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       const nextResponse = await this.callAI(this.messages);
       if (this.agentStopped || runId !== this.agentRunId) return;
 
-      this.addMessage("assistant", nextResponse);
+      const messageEl = this.addMessage("assistant", nextResponse);
       this.messages.push({ role: "assistant", content: nextResponse });
-      this.transcript.push({ role: "assistant", content: nextResponse });
+      const assistantTurn: Message = {
+        role: "assistant",
+        content: nextResponse,
+      };
+      this.transcript.push(assistantTurn);
+      this.bindMessageMeta(messageEl, assistantTurn);
       currentResponse = nextResponse;
     }
 
@@ -3265,10 +5865,15 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       this.currentAbortController = null;
     }
 
+    this.foldLiveExtras();
     this.clearLiveAssistant();
     this.isProcessing = false;
     this.hideInterruptButton();
-    this.addSystemMessage("⛔ Operation interrupted by user");
+    const interruptEl = this.addMessage(
+      "system",
+      "⛔ Operation interrupted by user"
+    );
+    this.attachFoldedExtrasTo(interruptEl);
   }
 }
 
