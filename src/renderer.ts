@@ -44,6 +44,35 @@ interface AgentAction {
   args: Record<string, unknown>;
 }
 
+// Approval outcomes reported by the main process (it owns all dialogs now).
+const APPROVAL_ERROR_LABELS: Record<string, string> = {
+  user_denied: "denied by user",
+  user_cancelled: "cancelled by user",
+  approval_timeout: "approval timed out",
+};
+
+/**
+ * Extract an approval-related error code from a tool result, if any.
+ * Returns null for successes and for non-approval failures.
+ */
+function approvalErrorCode(result: unknown): string | null {
+  if (!result || typeof result !== "object") return null;
+  const record = result as { ok?: unknown; error?: unknown };
+  if (record.ok !== false) return null;
+  const error = record.error;
+  const code =
+    error && typeof error === "object"
+      ? (error as { code?: unknown }).code
+      : error;
+  if (
+    typeof code === "string" &&
+    Object.prototype.hasOwnProperty.call(APPROVAL_ERROR_LABELS, code)
+  ) {
+    return code;
+  }
+  return null;
+}
+
 // Frontend system prompt sent on Hermes calls only. Hermes layers this on top of
 // its own prompt, so the agent keeps its tools.
 function hermesSystemPrompt(agentMode: boolean): string {
@@ -491,57 +520,79 @@ class AIBrowser {
     const listContainer = document.getElementById("bookmarks-list");
     if (!listContainer) return;
 
+    listContainer.textContent = "";
+
     if (this.bookmarks.length === 0) {
-      listContainer.innerHTML =
-        '<p style="color: #6b7280; font-size: 14px">No bookmarks yet. Click ⭐ Bookmark to save the current page.</p>';
+      const empty = document.createElement("p");
+      empty.style.color = "#6b7280";
+      empty.style.fontSize = "14px";
+      empty.textContent =
+        "No bookmarks yet. Click ⭐ Bookmark to save the current page.";
+      listContainer.appendChild(empty);
       return;
     }
 
-    listContainer.innerHTML = this.bookmarks
-      .map(
-        (bookmark) => `
-      <div style="
-        padding: 12px;
-        background: white;
-        border: 1px solid #e5e7eb;
-        border-radius: 6px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        cursor: pointer;
-      " class="bookmark-item" data-url="${bookmark.url}" data-id="${bookmark.id}">
-        <span style="font-size: 16px">⭐</span>
-        <div style="flex: 1; min-width: 0">
-          <div style="font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
-            ${bookmark.title}
-          </div>
-          <div style="font-size: 12px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
-            ${bookmark.url}
-          </div>
-        </div>
-        <button class="btn btn-secondary" style="padding: 4px 8px; font-size: 12px" data-action="delete">
-          🗑️
-        </button>
-      </div>
-    `
-      )
-      .join("");
+    for (const bookmark of this.bookmarks) {
+      const item = document.createElement("div");
+      item.className = "bookmark-item";
+      item.dataset.url = bookmark.url;
+      item.dataset.id = bookmark.id;
+      item.style.padding = "12px";
+      item.style.background = "white";
+      item.style.border = "1px solid #e5e7eb";
+      item.style.borderRadius = "6px";
+      item.style.display = "flex";
+      item.style.alignItems = "center";
+      item.style.gap = "8px";
+      item.style.cursor = "pointer";
 
-    // Add click handlers
-    listContainer.querySelectorAll(".bookmark-item").forEach((item) => {
-      const url = item.getAttribute("data-url");
-      const id = item.getAttribute("data-id");
+      const star = document.createElement("span");
+      star.style.fontSize = "16px";
+      star.textContent = "⭐";
+      item.appendChild(star);
 
-      item.addEventListener("click", (e) => {
-        const target = e.target as HTMLElement;
-        if (target.getAttribute("data-action") === "delete") {
-          e.stopPropagation();
-          if (id) this.removeBookmark(id);
-        } else if (url) {
-          window.electronAPI.navigation.navigateTo(url);
-        }
+      const textWrap = document.createElement("div");
+      textWrap.style.flex = "1";
+      textWrap.style.minWidth = "0";
+
+      const titleEl = document.createElement("div");
+      titleEl.style.fontWeight = "500";
+      titleEl.style.fontSize = "14px";
+      titleEl.style.whiteSpace = "nowrap";
+      titleEl.style.overflow = "hidden";
+      titleEl.style.textOverflow = "ellipsis";
+      titleEl.textContent = bookmark.title;
+      textWrap.appendChild(titleEl);
+
+      const urlEl = document.createElement("div");
+      urlEl.style.fontSize = "12px";
+      urlEl.style.color = "#6b7280";
+      urlEl.style.whiteSpace = "nowrap";
+      urlEl.style.overflow = "hidden";
+      urlEl.style.textOverflow = "ellipsis";
+      urlEl.textContent = bookmark.url;
+      textWrap.appendChild(urlEl);
+
+      item.appendChild(textWrap);
+
+      const deleteBtn = document.createElement("button");
+      deleteBtn.type = "button";
+      deleteBtn.className = "btn btn-secondary";
+      deleteBtn.style.padding = "4px 8px";
+      deleteBtn.style.fontSize = "12px";
+      deleteBtn.textContent = "🗑️";
+      deleteBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.removeBookmark(bookmark.id);
       });
-    });
+      item.appendChild(deleteBtn);
+
+      item.addEventListener("click", () => {
+        window.electronAPI.navigation.navigateTo(bookmark.url);
+      });
+
+      listContainer.appendChild(item);
+    }
   }
 
   /**
@@ -756,7 +807,7 @@ class AIBrowser {
     this.messages = [];
     const messagesContainer = document.getElementById("chat-messages");
     if (messagesContainer) {
-      messagesContainer.innerHTML = "";
+      messagesContainer.textContent = "";
     }
     this.addSystemMessage("Chat cleared");
   }
@@ -1129,10 +1180,23 @@ Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's appro
 
     if (result.ok === false) {
       const error = result.error;
+      const code =
+        error && typeof error === "object"
+          ? (error as { code?: unknown }).code
+          : error;
+      const label =
+        typeof code === "string" &&
+        Object.prototype.hasOwnProperty.call(APPROVAL_ERROR_LABELS, code)
+          ? APPROVAL_ERROR_LABELS[code]
+          : "";
       const reason =
-        (error && typeof error === "object" ? error.code || error.message : error) ||
+        label ||
+        (error && typeof error === "object"
+          ? (error as { code?: unknown; message?: unknown }).code ||
+            (error as { message?: unknown }).message
+          : error) ||
         "failed";
-      return `✗ ${action.tool}: ${reason}`;
+      return `✗ ${action.tool}: ${String(reason)}`;
     }
 
     const data = result.data || {};
@@ -1196,27 +1260,13 @@ Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's appro
       for (const action of actions) {
         if (this.agentStopped || runId !== this.agentRunId) return;
 
-        const confirmed = this.autoApprove
-          ? true
-          : await window.electronAPI.agent.confirmAction(
-              action.tool,
-              JSON.stringify(action.args)
-            );
-
-        if (!confirmed) {
-          results.push({
-            tool: action.tool,
-            ok: false,
-            error: "denied by user",
-          });
-          this.addSystemMessage(`✗ ${action.tool}: denied by user`);
-          continue;
-        }
-
         try {
+          // Main owns every approval dialog and session allowlist; the renderer
+          // only passes the Auto-Approve preference through.
           const result: any = await window.electronAPI.page.runAction(
             action.tool,
-            action.args
+            action.args,
+            { auto: this.autoApprove }
           );
           const record: Record<string, unknown> =
             result && typeof result === "object"
@@ -1226,7 +1276,12 @@ Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's appro
                   error: { code: "internal", message: "No result from browser" },
                 };
           if (typeof record.tool !== "string") record.tool = action.tool;
-          results.push(record);
+          const approvalCode = approvalErrorCode(record);
+          if (approvalCode) {
+            results.push({ tool: action.tool, ok: false, error: approvalCode });
+          } else {
+            results.push(record);
+          }
           this.addSystemMessage(this.describeActionResult(action, record));
         } catch (error: any) {
           const message = error?.message || "action failed";
@@ -1256,6 +1311,8 @@ Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's appro
         resultsJson,
         "",
         `Current page: "${title}" (${url})`,
+        "",
+        "Actions may require the user's approval on this machine; a denied, cancelled, or timed-out action comes back with ok:false and an error code. Do not retry a denied action — continue another way or ask the user.",
         "",
         "Continue the task. To run another step, reply with a fenced action block:",
         "```action",

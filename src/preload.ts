@@ -74,8 +74,11 @@ const pageAPI = {
     ipcRenderer.invoke("page-snapshot", args),
   runAction: (
     tool: string,
-    args?: Record<string, unknown>
-  ): Promise<PageActionResult> => ipcRenderer.invoke("page-action", tool, args),
+    args?: Record<string, unknown>,
+    opts?: { auto?: boolean }
+  ): Promise<PageActionResult> => ipcRenderer.invoke("page-action", tool, args, opts),
+  auditTail: (): Promise<{ lines: string[] }> =>
+    ipcRenderer.invoke("page-audit-tail"),
 };
 
 // File system API (with dialogs)

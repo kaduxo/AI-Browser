@@ -3,8 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self' http: https:; font-src 'self' data:; object-src 'none'; base-uri 'none'"
+    />
     <title>AI Browser</title>
-    <script src="https://cdn.tailwindcss.com"></script>
     <style>
       * {
         margin: 0;
@@ -35,6 +38,15 @@
         padding: 0 16px;
         gap: 8px;
         z-index: 1000;
+      }
+
+      /* Toolbar label row (was Tailwind utility classes) */
+      .checkbox-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 14px;
+        color: #ffffff;
       }
 
       #content-container {
@@ -626,7 +638,7 @@
         <button id="interrupt-button" class="btn btn-danger">
           ⛔ INTERRUPT
         </button>
-        <label class="flex items-center gap-2 text-white text-sm">
+        <label class="checkbox-row">
           <span>Agent Mode</span>
           <label class="toggle-switch">
             <input type="checkbox" id="agent-mode-toggle" />
@@ -634,7 +646,7 @@
           </label>
         </label>
         <label
-          class="flex items-center gap-2 text-white text-sm"
+          class="checkbox-row"
           id="auto-approve-container"
           style="display: none"
         >

@@ -15,12 +15,10 @@ import {
 } from "electron";
 import * as path from "path";
 import * as fs from "fs";
-import { exec } from "child_process";
-import { promisify } from "util";
+import { spawn } from "child_process";
+import { pathToFileURL } from "url";
 import * as http from "http";
 import * as crypto from "crypto";
-
-const execAsync = promisify(exec);
 
 // Ad blocker - common ad domains
 const adDomains = [
@@ -72,6 +70,40 @@ function setupAdBlocker() {
   });
 }
 
+const UI_INDEX_FILE = path.join(__dirname, "../src/index.html");
+
+/**
+ * Hardening (slice 2): URL gates for navigation and external opens.
+ */
+function isAllowedPageUrl(rawUrl: string): boolean {
+  const url = String(rawUrl || "").trim();
+  if (url === "about:blank") return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The ONLY caller of shell.openExternal; safe by construction (http/https only).
+ */
+function openExternalIfSafe(rawUrl: string): boolean {
+  const url = String(rawUrl || "").trim();
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  } catch {
+    return false;
+  }
+  shell.openExternal(url).catch((error: any) => {
+    console.error("[Security] openExternal failed:", error?.message || error);
+  });
+  return true;
+}
+
 /**
  * Create the main application window with integrated browser view
  */
@@ -102,8 +134,27 @@ function createWindow() {
 
   mainWindow.setBrowserView(browserView);
 
+  // Hardening: the UI window never opens child windows and never navigates away
+  // from the bundled index.html.
+  const uiIndexUrl = pathToFileURL(UI_INDEX_FILE).href;
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    const target = String(url || "").split("#")[0].split("?")[0];
+    if (target !== uiIndexUrl) {
+      event.preventDefault();
+      console.warn("[Security] Blocked main-window navigation:", url);
+    }
+  });
+
+  // Hardening: deny every permission request from web content (camera, mic,
+  // geolocation, notifications, clipboard-read, ...). The default session is
+  // shared by the main window and the BrowserView.
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+    callback(false);
+  });
+
   // Load the main UI
-  mainWindow.loadFile(path.join(__dirname, "../src/index.html"));
+  mainWindow.loadFile(UI_INDEX_FILE);
 
   // Show window when ready
   mainWindow.once("ready-to-show", () => {
@@ -179,9 +230,20 @@ function setupBrowserViewHandlers() {
     mainWindow?.webContents.send("browser-title-updated", title);
   });
 
-  // Security: Open external links in default browser
+  // Security: page-initiated navigations stay on http(s) / about:blank.
+  webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedPageUrl(url)) {
+      event.preventDefault();
+      console.warn("[Security] Blocked page navigation:", url);
+    }
+  });
+
+  // Security: window.open / target=_blank only for http(s) URLs, opened in the
+  // system browser; everything else (file:, javascript:, custom schemes) denied.
   webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (!openExternalIfSafe(url)) {
+      console.warn("[Security] Blocked window.open:", url);
+    }
     return { action: "deny" };
   });
 }
@@ -1166,12 +1228,367 @@ async function takePageSnapshot(args?: {
 }
 
 /**
+ * Permission policy (slice 2)
+ * ONE permission layer for every page tool, shared by IPC `page-action` and the
+ * remote `POST /v1/tool` endpoint: tool tiers, native dialogs, a per-session
+ * allowlist keyed by (tool, host), and a JSONL audit log of every decision.
+ */
+
+type ToolTier = "read_only" | "state_changing" | "sensitive";
+
+const READ_ONLY_TOOLS: string[] = [
+  "snapshot",
+  "read_page",
+  "wait_for",
+  "scroll",
+  "hover",
+  "highlight",
+];
+
+const STATE_CHANGING_TOOLS: string[] = [
+  "click",
+  "type",
+  "press_key",
+  "navigate",
+  "search",
+  "go_back",
+  "go_forward",
+  "reload",
+  "select_option",
+];
+
+const SENSITIVE_TOOLS: string[] = ["script"];
+
+function toolTier(tool: string): ToolTier | null {
+  if (READ_ONLY_TOOLS.indexOf(tool) !== -1) return "read_only";
+  if (STATE_CHANGING_TOOLS.indexOf(tool) !== -1) return "state_changing";
+  if (SENSITIVE_TOOLS.indexOf(tool) !== -1) return "sensitive";
+  return null;
+}
+
+type PermissionSource = "renderer" | "remote";
+type AuditDecision =
+  | "auto"
+  | "allowed"
+  | "denied"
+  | "allowlisted"
+  | "approval_timeout";
+
+type PageActionOptions = { auto?: boolean };
+type RunPageActionOptions = { auto?: boolean; source?: PermissionSource };
+
+type AuditEntry = {
+  ts: string;
+  source: PermissionSource;
+  tool: string;
+  argsPreview: string;
+  pageUrl: string;
+  host: string;
+  decision: AuditDecision;
+};
+
+const APPROVAL_TIMEOUT_MS = 180_000;
+const AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const AUDIT_TAIL_LINES = 100;
+const ARGS_PREVIEW_DIALOG_CHARS = 600;
+const ARGS_PREVIEW_AUDIT_CHARS = 400;
+
+// (tool, host) pairs the user allowed for this session via the dialog checkbox.
+const sessionAllowlist = new Set<string>();
+
+function allowlistKey(tool: string, host: string): string {
+  return `${tool}::${host.toLowerCase()}`;
+}
+
+function hostFromUrl(rawUrl: string): string {
+  if (!rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname || "";
+  } catch {
+    return "";
+  }
+}
+
+function currentPageUrl(): string {
+  if (!browserView) return "";
+  try {
+    return browserView.webContents.getURL() || "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Never write secrets/keys to the audit log or dialogs: redact secret-looking
+ * JSON fields, then cap the preview.
+ */
+function redactAndCap(text: string, cap: number): string {
+  const redacted = text.replace(
+    /("[^"]*(?:password|passwd|secret|token|apikey|api_key|authorization|cookie)[^"]*"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+    '$1"[redacted]"'
+  );
+  return redacted.length > cap ? redacted.slice(0, cap) : redacted;
+}
+
+function previewArgs(
+  args: Record<string, unknown>,
+  cap: number,
+  pretty: boolean = false
+): string {
+  let text = "";
+  try {
+    text = pretty ? JSON.stringify(args || {}, null, 2) : JSON.stringify(args || {});
+  } catch {
+    text = "[unserializable arguments]";
+  }
+  if (typeof text !== "string") text = String(text);
+  return redactAndCap(text, cap);
+}
+
+function auditLogFile(): string {
+  return path.join(app.getPath("userData"), "audit-log.jsonl");
+}
+
+/** Rotate the audit log to `audit-log.jsonl.1` (overwrite) when > 2 MB. */
+function rotateAuditLogIfNeeded(file: string): void {
+  try {
+    const stats = fs.statSync(file);
+    if (stats.size <= AUDIT_LOG_MAX_BYTES) return;
+    const rotated = `${file}.1`;
+    try {
+      fs.rmSync(rotated, { force: true });
+    } catch {
+      /* best effort */
+    }
+    fs.renameSync(file, rotated);
+  } catch {
+    /* no log yet or unreadable — nothing to rotate */
+  }
+}
+
+function appendAuditEntry(entry: AuditEntry): void {
+  const file = auditLogFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    rotateAuditLogIfNeeded(file);
+    fs.appendFileSync(file, JSON.stringify(entry) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      /* best effort (e.g. filesystems without POSIX modes) */
+    }
+  } catch (error: any) {
+    console.error("[Audit] Failed to write audit log:", error?.message || error);
+  }
+}
+
+/**
+ * Typed text may be a password or a card number: never persist it to the log.
+ */
+function auditArgsFor(
+  tool: string,
+  args: Record<string, unknown>
+): Record<string, unknown> {
+  if (tool !== "type") return args;
+  const copy: Record<string, unknown> = { ...args };
+  const typed = copy["text"];
+  if (typeof typed === "string") {
+    copy["text"] = `[${typed.length} chars omitted]`;
+  }
+  return copy;
+}
+
+function recordAudit(
+  tool: string,
+  args: Record<string, unknown>,
+  source: PermissionSource,
+  decision: AuditDecision,
+  pageUrl: string,
+  host: string
+): void {
+  appendAuditEntry({
+    ts: new Date().toISOString(),
+    source,
+    tool,
+    argsPreview: previewArgs(auditArgsFor(tool, args), ARGS_PREVIEW_AUDIT_CHARS),
+    pageUrl,
+    host,
+    decision,
+  });
+}
+
+async function readAuditTail(): Promise<{ lines: string[] }> {
+  try {
+    const raw = await fs.promises.readFile(auditLogFile(), "utf8");
+    const lines = raw.split(/\r?\n/).filter((line) => line.trim() !== "");
+    return { lines: lines.slice(-AUDIT_TAIL_LINES) };
+  } catch {
+    return { lines: [] };
+  }
+}
+
+/** One-line human description of a state-changing tool for the dialog. */
+function describeAction(tool: string, args: Record<string, unknown>): string {
+  switch (tool) {
+    case "click": {
+      const target =
+        getStringArg(args, "text").trim() ||
+        getStringArg(args, "selector").trim() ||
+        getStringArg(args, "ref").trim();
+      return target ? `click "${target}"` : "click on the page";
+    }
+    case "type": {
+      const target =
+        getStringArg(args, "ref").trim() || getStringArg(args, "selector").trim();
+      // Never echo the typed text: it may be a password.
+      return target ? `type text into ${target}` : "type text into the page";
+    }
+    case "press_key": {
+      const key = getStringArg(args, "key").trim();
+      return key ? `press the ${key} key` : "press a key";
+    }
+    case "navigate": {
+      const url = getStringArg(args, "url").trim();
+      return url ? `navigate to ${url}` : "navigate to another page";
+    }
+    case "search": {
+      const query = getStringArg(args, "query").trim();
+      return query ? `search for "${query}"` : "search the web";
+    }
+    case "go_back":
+      return "go back in the history";
+    case "go_forward":
+      return "go forward in the history";
+    case "reload":
+      return "reload the page";
+    case "select_option": {
+      const value = getStringArg(args, "value").trim();
+      return value ? `select "${value}" in a dropdown` : "select a dropdown option";
+    }
+    default:
+      return `run ${tool} on the page`;
+  }
+}
+
+type ApprovalReply = { response: number; checkboxChecked: boolean };
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout: Promise<T | null> = new Promise<T | null>((resolve) => {
+    timer = setTimeout(() => resolve(null), ms);
+  });
+  const racy: Promise<T | null> = promise.then((value: T): T | null => value);
+  return Promise.race<T | null>([racy, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
+}
+
+async function requestActionApproval(
+  tool: string,
+  args: Record<string, unknown>,
+  pageUrl: string,
+  host: string
+): Promise<{ allowed: boolean; decision: AuditDecision }> {
+  const options: Electron.MessageBoxOptions = {
+    type: "warning",
+    title: `Permission — ${tool}`,
+    message: `The AI wants to ${describeAction(tool, args)}`,
+    detail: `Arguments: ${previewArgs(
+      args,
+      ARGS_PREVIEW_DIALOG_CHARS,
+      true
+    )}\nCurrent page: ${pageUrl || "(none)"}`,
+    buttons: ["Deny", "Allow"],
+    defaultId: 0,
+    cancelId: 0,
+  };
+  if (host) {
+    options.checkboxLabel = `Allow ${tool} on ${host} for this session`;
+    options.checkboxChecked = false;
+  }
+
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const dialogPromise: Promise<ApprovalReply> = (parent
+    ? dialog.showMessageBox(parent, options)
+    : dialog.showMessageBox(options)
+  ).then((result) => ({
+    response: result.response,
+    checkboxChecked: result.checkboxChecked === true,
+  }));
+
+  const reply = await withTimeout(dialogPromise, APPROVAL_TIMEOUT_MS);
+  if (!reply) {
+    console.warn(
+      `[Permission] ${tool} approval timed out after ${APPROVAL_TIMEOUT_MS} ms`
+    );
+    return { allowed: false, decision: "approval_timeout" };
+  }
+  if (reply.response === 1) {
+    if (reply.checkboxChecked && host) {
+      sessionAllowlist.add(allowlistKey(tool, host));
+    }
+    return { allowed: true, decision: "allowed" };
+  }
+  return { allowed: false, decision: "denied" };
+}
+
+type PermissionOutcome =
+  | { allowed: true; decision: AuditDecision }
+  | { allowed: false; decision: AuditDecision; error: ActionError };
+
+async function authorizePageAction(
+  tool: string,
+  tier: ToolTier,
+  args: Record<string, unknown>,
+  options: RunPageActionOptions,
+  pageUrl: string,
+  host: string
+): Promise<PermissionOutcome> {
+  if (tier === "read_only") {
+    return { allowed: true, decision: "auto" };
+  }
+  if (tier === "sensitive") {
+    // `script` always confirms, inside confirmAndRunScript's own dialog
+    // (never double-prompt, never allowlisted, never auto).
+    return { allowed: true, decision: "allowed" };
+  }
+  // STATE_CHANGING: auto toggle, then session allowlist, then native dialog.
+  if (options.auto === true) {
+    return { allowed: true, decision: "auto" };
+  }
+  if (host && sessionAllowlist.has(allowlistKey(tool, host))) {
+    return { allowed: true, decision: "allowlisted" };
+  }
+  const approval = await requestActionApproval(tool, args, pageUrl, host);
+  if (approval.allowed) {
+    return { allowed: true, decision: approval.decision };
+  }
+  if (approval.decision === "approval_timeout") {
+    return {
+      allowed: false,
+      decision: "approval_timeout",
+      error: { code: "approval_timeout", message: "Approval timed out" },
+    };
+  }
+  return {
+    allowed: false,
+    decision: "denied",
+    error: { code: "user_denied", message: "Denied by user" },
+  };
+}
+
+/**
  * Single entry point for page tools: used by IPC `page-action` and the remote
- * `POST /v1/tool` endpoint.
+ * `POST /v1/tool` endpoint. Every decision passes through authorizePageAction
+ * and is written to the audit log.
  */
 async function runPageAction(
   tool: string,
-  args?: Record<string, unknown>
+  args?: Record<string, unknown>,
+  opts?: RunPageActionOptions
 ): Promise<PageAction> {
   const name = typeof tool === "string" ? tool.trim() : "";
   if (!name) return actionError("", "invalid_args", "tool is required");
@@ -1181,7 +1598,35 @@ async function runPageAction(
       ? (args as Record<string, unknown>)
       : {};
 
+  const source: PermissionSource =
+    opts && opts.source === "remote" ? "remote" : "renderer";
+  const autoRequested = !!opts && opts.auto === true;
+
   try {
+    const tier = toolTier(name);
+    if (!tier) {
+      return actionError(name, "unknown_tool", `Unknown tool: ${name}`);
+    }
+
+    const pageUrl = currentPageUrl();
+    const host = hostFromUrl(pageUrl);
+    const outcome = await authorizePageAction(
+      name,
+      tier,
+      a,
+      { auto: autoRequested, source },
+      pageUrl,
+      host
+    );
+    if (!outcome.allowed) {
+      recordAudit(name, a, source, outcome.decision, pageUrl, host);
+      return { ok: false, tool: name, error: outcome.error };
+    }
+    // `script` records its own outcome after confirmAndRunScript.
+    if (tier !== "sensitive") {
+      recordAudit(name, a, source, outcome.decision, pageUrl, host);
+    }
+
     switch (name) {
       case "navigate": {
         const url = getStringArg(a, "url").trim();
@@ -1725,6 +2170,7 @@ async function runPageAction(
         const result = await confirmAndRunScript(script);
         if (!result.success) {
           const message = result.error || "Script failed";
+          recordAudit(name, a, source, "denied", pageUrl, host);
           if (message === "User cancelled") {
             return actionError(name, "user_cancelled", "User cancelled");
           }
@@ -1733,6 +2179,7 @@ async function runPageAction(
           }
           return actionError(name, "internal", message);
         }
+        recordAudit(name, a, source, "allowed", pageUrl, host);
         let url = "";
         let title = "";
         if (browserView) {
@@ -1774,13 +2221,27 @@ ipcMain.handle("page-snapshot", async (event, args?: { maxText?: number }) => {
   }
 });
 
+ipcMain.handle("page-audit-tail", async () => readAuditTail());
+
 ipcMain.handle(
   "page-action",
-  async (event, tool: string, args?: Record<string, unknown>) =>
-    runPageAction(tool, args)
+  async (
+    event,
+    tool: string,
+    args?: Record<string, unknown>,
+    opts?: PageActionOptions
+  ) => {
+    // `opts.auto === true` (Auto-Approve toggle in the UI) skips the dialog for
+    // STATE_CHANGING tools only; SENSITIVE tools always confirm in main.
+    const auto =
+      !!opts && typeof opts === "object" && (opts as PageActionOptions).auto === true;
+    return runPageAction(tool, args, { auto, source: "renderer" });
+  }
 );
 
 // File operations (with user approval)
+const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
+
 ipcMain.handle("read-file", async () => {
   try {
     const result = await dialog.showOpenDialog(mainWindow!, {
@@ -1796,7 +2257,14 @@ ipcMain.handle("read-file", async () => {
     }
 
     const filePath = result.filePaths[0];
-    const content = fs.readFileSync(filePath, "utf-8");
+    const stats = await fs.promises.stat(filePath);
+    if (!stats.isFile()) {
+      return { success: false, error: "Not a regular file" };
+    }
+    if (stats.size > MAX_READ_FILE_BYTES) {
+      return { success: false, error: "File too large (max 2 MB)" };
+    }
+    const content = await fs.promises.readFile(filePath, "utf-8");
 
     console.log("[Security] File read:", filePath);
     return { success: true, content, path: filePath };
@@ -1835,7 +2303,124 @@ ipcMain.handle(
   }
 );
 
-// Shell command execution (sandboxed and confirmed)
+// Shell command execution (confirmed, argv spawn — never a shell)
+const COMMAND_TIMEOUT_MS = 30_000;
+const COMMAND_MAX_OUTPUT_BYTES = 1024 * 1024;
+
+/**
+ * Split a command string into argv tokens, honoring single/double quotes.
+ * No shell is involved: the first token is the binary, the rest are literals.
+ */
+function parseCommandLine(command: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      // Inside double quotes, \" and \\ are escapes; inside single quotes
+      // everything is literal (POSIX).
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) {
+        const next = command[i + 1];
+        if (next === '"' || next === "\\") {
+          current += next;
+          i++;
+          continue;
+        }
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken || current.length > 0) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken || current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+type CommandResult = {
+  success: boolean;
+  stdout?: string;
+  stderr?: string;
+  code?: number | null;
+  error?: string;
+};
+
+function runCommandArgv(argv: string[]): Promise<CommandResult> {
+  return new Promise<CommandResult>((resolve) => {
+    let settled = false;
+    const finish = (result: CommandResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    let child: ReturnType<typeof spawn> | null = null;
+    try {
+      child = spawn(argv[0], argv.slice(1), {
+        timeout: COMMAND_TIMEOUT_MS,
+        shell: false,
+        windowsHide: true,
+      });
+    } catch (error: any) {
+      finish({ success: false, error: error?.message || String(error) });
+      return;
+    }
+    if (!child) {
+      finish({ success: false, error: "Failed to start command" });
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < COMMAND_MAX_OUTPUT_BYTES) {
+        stdout += chunk.toString("utf8");
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderr.length < COMMAND_MAX_OUTPUT_BYTES) {
+        stderr += chunk.toString("utf8");
+      }
+    });
+    child.on("error", (error: Error) => {
+      finish({ success: false, error: error.message, stdout, stderr });
+    });
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (code === 0) {
+        finish({ success: true, stdout, stderr, code });
+        return;
+      }
+      const reason =
+        code === null
+          ? `Command terminated${signal ? ` (${signal})` : ""}`
+          : `Command exited with code ${code}`;
+      finish({ success: false, error: reason, stdout, stderr, code });
+    });
+  });
+}
+
 ipcMain.handle("execute-command", async (event, command: string) => {
   try {
     // Security: Show confirmation dialog with command
@@ -1853,14 +2438,16 @@ ipcMain.handle("execute-command", async (event, command: string) => {
       return { success: false, error: "User cancelled" };
     }
 
-    // Execute command with timeout
-    const { stdout, stderr } = await execAsync(command, {
-      timeout: 30000, // 30 second timeout
-      maxBuffer: 1024 * 1024, // 1MB max output
-    });
+    const raw = typeof command === "string" ? command.trim() : "";
+    const argv = parseCommandLine(raw);
+    if (argv.length === 0 || !argv[0]) {
+      return { success: false, error: "Empty command" };
+    }
 
-    console.log("[Security] Command executed:", command);
-    return { success: true, stdout, stderr };
+    // Execute without a shell so metacharacters are inert.
+    const outcome = await runCommandArgv(argv);
+    console.log("[Security] Command executed (argv):", argv.length);
+    return outcome;
   } catch (error: any) {
     console.error("Error executing command:", error);
     return { success: false, error: error.message };
@@ -2185,6 +2772,12 @@ const REMOTE_CONTROL_HOST =
   process.env.AI_BROWSER_REMOTE_HOST || "127.0.0.1";
 const REMOTE_CONTROL_PORT = Number(process.env.AI_BROWSER_REMOTE_PORT || 8643);
 const REMOTE_BODY_LIMIT = 256 * 1024;
+// Remote callers never get the auto-approve shortcut: STATE_CHANGING tools
+// confirm on this laptop, SENSITIVE always confirms.
+const REMOTE_ACTION_OPTIONS: RunPageActionOptions = {
+  auto: false,
+  source: "remote",
+};
 
 function remoteTokenFile(): string {
   return path.join(app.getPath("userData"), "remote-token.json");
@@ -2248,7 +2841,7 @@ function startRemoteControl(): void {
     const pathname = (req.url || "").split("?")[0];
     try {
       if (req.method === "GET" && pathname === "/v1/page") {
-        const result = await runPageAction("read_page", {});
+        const result = await runPageAction("read_page", {}, REMOTE_ACTION_OPTIONS);
         if (result.ok) return finish(200, result.data);
         if (result.error.code === "no_page") {
           return finish(503, { error: "no page loaded" });
@@ -2267,7 +2860,11 @@ function startRemoteControl(): void {
         if (!parsed || typeof parsed.url !== "string" || !parsed.url.trim()) {
           return finish(400, { error: "url is required" });
         }
-        const result = await runPageAction("navigate", { url: parsed.url });
+        const result = await runPageAction(
+          "navigate",
+          { url: parsed.url },
+          REMOTE_ACTION_OPTIONS
+        );
         if (result.ok) {
           const dataUrl =
             result.data && typeof result.data.url === "string"
@@ -2300,7 +2897,11 @@ function startRemoteControl(): void {
         ) {
           return finish(400, { error: "script is required" });
         }
-        const result = await runPageAction("script", { script: parsed.script });
+        const result = await runPageAction(
+          "script",
+          { script: parsed.script },
+          REMOTE_ACTION_OPTIONS
+        );
         if (result.ok) {
           return finish(200, {
             success: true,
@@ -2333,7 +2934,7 @@ function startRemoteControl(): void {
           !Array.isArray(parsed.args)
             ? (parsed.args as Record<string, unknown>)
             : {};
-        const result = await runPageAction(toolName, toolArgs);
+        const result = await runPageAction(toolName, toolArgs, REMOTE_ACTION_OPTIONS);
         const envelope: {
           ok: boolean;
           data?: any;
