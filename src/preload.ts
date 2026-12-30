@@ -51,6 +51,56 @@ export type TabsPayload = {
 
 export type TabCreateResult = TabsPayload & { tabId: string };
 
+// Hermes chat types (slice 4: streaming + saved conversations)
+export type HermesChatMessage = { role: string; content: string };
+
+export type HermesChatArgs = {
+  baseUrl: string;
+  profile?: string;
+  model?: string;
+  messages: HermesChatMessage[];
+  temperature?: number;
+  maxTokens?: number;
+};
+
+export type HermesChatStreamArgs = HermesChatArgs & { requestId: string };
+
+export type HermesChatResult = {
+  content: string;
+  finishReason: string;
+  errorCode: string;
+  iterationBudgetExhausted: boolean;
+};
+
+export type HermesChunkData = { requestId: string; delta: string };
+
+// Conversation persistence types
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messageCount: number;
+};
+
+export type ConversationRecord = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: HermesChatMessage[];
+};
+
+export type ConversationSaveArgs = {
+  id?: string;
+  title: string;
+  messages: HermesChatMessage[];
+};
+
+export type ConversationSaveResult = {
+  id: string;
+  title: string;
+  updatedAt: number;
+};
+
 // Navigation API
 const navigationAPI = {
   navigateTo: (url: string): Promise<NavigateResult> =>
@@ -139,17 +189,32 @@ const adBlockerAPI = {
 const hermesAPI = {
   setKey: (key: string) => ipcRenderer.invoke("hermes-set-key", key),
   keyStatus: () => ipcRenderer.invoke("hermes-key-status"),
-  chat: (args: {
-    baseUrl: string;
-    profile?: string;
-    model?: string;
-    messages: { role: string; content: string }[];
-    temperature?: number;
-    maxTokens?: number;
-  }) => ipcRenderer.invoke("hermes-chat", args),
-  abort: () => ipcRenderer.invoke("hermes-abort"),
+  chat: (args: HermesChatArgs): Promise<HermesChatResult> =>
+    ipcRenderer.invoke("hermes-chat", args),
+  chatStream: (args: HermesChatStreamArgs): Promise<HermesChatResult> =>
+    ipcRenderer.invoke("hermes-chat-stream", args),
+  abort: (requestId?: string) => ipcRenderer.invoke("hermes-abort", requestId),
+  onChunk: (callback: (data: HermesChunkData) => void): (() => void) => {
+    const listener = (_event: unknown, data: HermesChunkData) => callback(data);
+    ipcRenderer.on("hermes-chunk", listener);
+    return () => {
+      ipcRenderer.removeListener("hermes-chunk", listener);
+    };
+  },
   test: (args: { baseUrl: string; profile?: string; model?: string }) =>
     ipcRenderer.invoke("hermes-test", args),
+};
+
+// Saved conversations API (slice 4)
+const conversationsAPI = {
+  list: (): Promise<{ conversations: ConversationSummary[] }> =>
+    ipcRenderer.invoke("conversations-list"),
+  get: (id: string): Promise<ConversationRecord | null> =>
+    ipcRenderer.invoke("conversations-get", id),
+  save: (args: ConversationSaveArgs): Promise<ConversationSaveResult> =>
+    ipcRenderer.invoke("conversations-save", args),
+  remove: (id: string): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("conversations-delete", id),
 };
 
 // Expose APIs to renderer
@@ -163,6 +228,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   agent: agentAPI,
   adBlocker: adBlockerAPI,
   hermes: hermesAPI,
+  conversations: conversationsAPI,
 });
 
 // Type definitions for TypeScript
@@ -176,6 +242,7 @@ export interface ElectronAPI {
   agent: typeof agentAPI;
   adBlocker: typeof adBlockerAPI;
   hermes: typeof hermesAPI;
+  conversations: typeof conversationsAPI;
 }
 
 declare global {

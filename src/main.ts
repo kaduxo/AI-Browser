@@ -2973,6 +2973,8 @@ const HERMES_PROFILE_RE = /^[A-Za-z0-9._-]+$/;
 
 let hermesAbortController: AbortController | null = null;
 let hermesAbortedByUser = false;
+// Request id of the single in-flight Hermes request (used by hermes-abort + hermes-chunk)
+let hermesActiveRequestId: string | null = null;
 
 function hermesKeyFile(): string {
   return path.join(app.getPath("userData"), "hermes-key.json");
@@ -3063,10 +3065,14 @@ ipcMain.handle("hermes-key-status", async () => {
   return { configured: !!key && key.length > 0 };
 });
 
-ipcMain.handle("hermes-abort", async () => {
+ipcMain.handle("hermes-abort", async (event, requestId?: string) => {
+  const wanted = typeof requestId === "string" ? requestId.trim() : "";
   if (hermesAbortController) {
-    hermesAbortedByUser = true;
-    hermesAbortController.abort(new Error("Request aborted by user"));
+    // Single in-flight request: abort unless the caller names a different request.
+    if (!wanted || !hermesActiveRequestId || hermesActiveRequestId === wanted) {
+      hermesAbortedByUser = true;
+      hermesAbortController.abort(new Error("Request aborted by user"));
+    }
   }
   return { ok: true };
 });
@@ -3236,6 +3242,464 @@ ipcMain.handle("hermes-chat", async (event, args: any) => {
   } finally {
     clearTimeout(timer);
     if (hermesAbortController === controller) hermesAbortController = null;
+  }
+});
+
+/**
+ * Streaming Hermes chat (slice 4): same contract as `hermes-chat` but requests
+ * `"stream": true`, parses the SSE stream, forwards each text delta to the
+ * renderer as `hermes-chunk { requestId, delta }`, and resolves with the same
+ * `{ content, finishReason, errorCode, iterationBudgetExhausted }` shape.
+ */
+ipcMain.handle("hermes-chat-stream", async (event, args: any) => {
+  const {
+    baseUrl,
+    profile,
+    model,
+    messages,
+    temperature,
+    maxTokens,
+    requestId,
+  } = args || {};
+  const chunkRequestId =
+    typeof requestId === "string" && requestId.trim()
+      ? requestId.trim()
+      : `hermes-${Date.now()}`;
+  const key = readHermesKey();
+  if (!key) {
+    throw new Error(
+      "Hermes API key not configured. Open Settings, paste the key and leave the field."
+    );
+  }
+  const { url } = hermesEndpoints(baseUrl, profile || "");
+
+  const controller = new AbortController();
+  hermesAbortController = controller;
+  hermesAbortedByUser = false;
+  hermesActiveRequestId = chunkRequestId;
+  const timer = setTimeout(
+    () =>
+      controller.abort(
+        new Error(`Hermes request timed out after ${HERMES_TIMEOUT_MS / 1000}s`)
+      ),
+    HERMES_TIMEOUT_MS
+  );
+
+  const buildAbortError = (): Error => {
+    const reason: unknown = controller.signal.reason;
+    const abortError = new Error(
+      hermesAbortedByUser
+        ? "Request aborted by user"
+        : reason instanceof Error
+        ? reason.message
+        : "Request aborted"
+    );
+    abortError.name = "AbortError";
+    return abortError;
+  };
+
+  const sendChunk = (delta: string): void => {
+    if (!delta) return;
+    if (event.sender.isDestroyed()) return;
+    event.sender.send("hermes-chunk", { requestId: chunkRequestId, delta });
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: model || "hermes-agent",
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+      }),
+      signal: controller.signal,
+    });
+  } catch (error: any) {
+    clearTimeout(timer);
+    if (hermesAbortController === controller) hermesAbortController = null;
+    if (hermesActiveRequestId === chunkRequestId) hermesActiveRequestId = null;
+    if (controller.signal.aborted) {
+      throw buildAbortError();
+    }
+    throw new Error(`Hermes request failed: ${error?.message || error}`);
+  }
+
+  try {
+    if (!response.ok) {
+      const body = await response.text();
+      let data: any = null;
+      try {
+        data = body ? JSON.parse(body) : null;
+      } catch {
+        data = null;
+      }
+      const code = data?.error?.code || data?.hermes?.error_code || "";
+      const detail =
+        data?.error?.message || body.slice(0, 300) || response.statusText;
+      if (response.status === 409 || code === "admission_conflict") {
+        throw new Error(
+          `Hermes refused the request (admission_conflict, HTTP 409): ${detail}`
+        );
+      }
+      throw new Error(
+        `Hermes HTTP ${response.status}${code ? ` (${code})` : ""}: ${detail}`
+      );
+    }
+
+    const contentType = String(
+      response.headers.get("content-type") || ""
+    ).toLowerCase();
+
+    // Fallback: gateway ignored `stream: true` and answered with plain JSON.
+    if (!contentType.includes("text/event-stream")) {
+      const body = await response.text();
+      let data: any = null;
+      try {
+        data = body ? JSON.parse(body) : null;
+      } catch {
+        data = null;
+      }
+      if (!data || !Array.isArray(data.choices) || data.choices.length === 0) {
+        throw new Error(
+          `Hermes returned no choices${
+            data?.hermes?.error_code ? ` (${data.hermes.error_code})` : ""
+          }`
+        );
+      }
+      const choice = data.choices[0];
+      const content =
+        typeof choice?.message?.content === "string"
+          ? choice.message.content
+          : "";
+      const finishReason = choice?.finish_reason || "stop";
+      const errorCode = data?.hermes?.error_code || "";
+      if (finishReason === "cancelled" || finishReason === "error") {
+        throw new Error(
+          data?.hermes?.error ||
+            `Hermes turn ended with finish_reason "${finishReason}"${
+              errorCode ? ` (${errorCode})` : ""
+            }`
+        );
+      }
+      sendChunk(content);
+      return {
+        content,
+        finishReason,
+        errorCode,
+        iterationBudgetExhausted:
+          finishReason === "length" && errorCode === "iteration_budget_exhausted",
+      };
+    }
+
+    const stream = response.body;
+    if (!stream) {
+      throw new Error("Hermes returned an empty stream");
+    }
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let content = "";
+    let finishReason = "";
+    let errorCode = "";
+    let hermesError = "";
+    let sawDone = false;
+
+    const handleLine = (rawLine: string): void => {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload || sawDone) return;
+      if (payload === "[DONE]") {
+        sawDone = true;
+        return;
+      }
+      let data: any = null;
+      try {
+        data = JSON.parse(payload);
+      } catch {
+        return;
+      }
+      if (!data || typeof data !== "object") return;
+      if (data.hermes && typeof data.hermes === "object") {
+        if (typeof data.hermes.error_code === "string" && data.hermes.error_code) {
+          errorCode = data.hermes.error_code;
+        }
+        if (typeof data.hermes.error === "string" && data.hermes.error) {
+          hermesError = data.hermes.error;
+        }
+      }
+      const choice =
+        Array.isArray(data.choices) && data.choices.length > 0
+          ? data.choices[0]
+          : null;
+      if (!choice) return;
+      if (typeof choice.finish_reason === "string" && choice.finish_reason) {
+        finishReason = choice.finish_reason;
+      }
+      const delta = choice?.delta?.content;
+      if (typeof delta === "string" && delta.length > 0) {
+        content += delta;
+        sendChunk(delta);
+      }
+    };
+
+    try {
+      while (!sawDone) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl = buffer.indexOf("\n");
+        while (nl >= 0) {
+          handleLine(buffer.slice(0, nl));
+          buffer = buffer.slice(nl + 1);
+          nl = buffer.indexOf("\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (!sawDone && buffer.trim()) {
+        for (const line of buffer.split("\n")) handleLine(line);
+      }
+    } catch (error: any) {
+      if (controller.signal.aborted) {
+        throw buildAbortError();
+      }
+      throw new Error(
+        `Hermes stream failed: ${error?.message || error}`
+      );
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+
+    if (finishReason === "cancelled" || finishReason === "error") {
+      throw new Error(
+        hermesError ||
+          `Hermes turn ended with finish_reason "${finishReason}"${
+            errorCode ? ` (${errorCode})` : ""
+          }`
+      );
+    }
+
+    return {
+      content,
+      finishReason: finishReason || "stop",
+      errorCode,
+      iterationBudgetExhausted:
+        finishReason === "length" && errorCode === "iteration_budget_exhausted",
+    };
+  } finally {
+    clearTimeout(timer);
+    if (hermesAbortController === controller) hermesAbortController = null;
+    if (hermesActiveRequestId === chunkRequestId) hermesActiveRequestId = null;
+  }
+});
+
+/**
+ * Conversation persistence (slice 4)
+ * One JSON file per conversation under `userData/conversations` (dir 0700,
+ * files 0600). Ids are validated against a strict regex so no path traversal
+ * is possible; anything invalid yields null/false.
+ */
+
+const CONVERSATION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const CONVERSATION_MAX_MESSAGES = 200;
+const CONVERSATION_TITLE_MAX = 80;
+
+type ConversationMessage = { role: string; content: string };
+
+type ConversationSummary = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messageCount: number;
+};
+
+type ConversationRecord = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: ConversationMessage[];
+};
+
+function conversationsDir(): string {
+  return path.join(app.getPath("userData"), "conversations");
+}
+
+function isValidConversationId(id: unknown): id is string {
+  return typeof id === "string" && CONVERSATION_ID_RE.test(id);
+}
+
+function conversationFile(id: string): string {
+  return path.join(conversationsDir(), `${id}.json`);
+}
+
+async function ensureConversationsDir(): Promise<string> {
+  const dir = conversationsDir();
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  try {
+    await fs.promises.chmod(dir, 0o700);
+  } catch {}
+  return dir;
+}
+
+function normalizeConversationTitle(title: unknown): string {
+  const raw = typeof title === "string" ? title : "";
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  return (trimmed || "Untitled").slice(0, CONVERSATION_TITLE_MAX);
+}
+
+function normalizeConversationMessages(messages: unknown): ConversationMessage[] {
+  if (!Array.isArray(messages)) return [];
+  const out: ConversationMessage[] = [];
+  for (const entry of messages) {
+    if (!entry || typeof entry !== "object") continue;
+    const role = (entry as { role?: unknown }).role;
+    const content = (entry as { content?: unknown }).content;
+    if (typeof role !== "string" || typeof content !== "string") continue;
+    out.push({ role: role.slice(0, 32), content });
+  }
+  return out.slice(-CONVERSATION_MAX_MESSAGES);
+}
+
+async function readConversation(id: unknown): Promise<ConversationRecord | null> {
+  if (!isValidConversationId(id)) return null;
+  try {
+    const raw = await fs.promises.readFile(conversationFile(id), "utf8");
+    const parsed: any = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const updatedAt =
+      typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+        ? parsed.updatedAt
+        : 0;
+    return {
+      id,
+      title: normalizeConversationTitle(parsed.title),
+      updatedAt,
+      messages: normalizeConversationMessages(parsed.messages),
+    };
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error(
+        "[Conversations] Failed to read conversation:",
+        id,
+        error?.message || error
+      );
+    }
+    return null;
+  }
+}
+
+async function conversationIdExists(id: string): Promise<boolean> {
+  try {
+    await fs.promises.access(conversationFile(id));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+ipcMain.handle("conversations-list", async () => {
+  const dir = await ensureConversationsDir();
+  let names: string[] = [];
+  try {
+    names = await fs.promises.readdir(dir);
+  } catch (error: any) {
+    console.error(
+      "[Conversations] Failed to list conversations:",
+      error?.message || error
+    );
+    return { conversations: [] };
+  }
+  const conversations: ConversationSummary[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -".json".length);
+    if (!isValidConversationId(id)) continue;
+    const record = await readConversation(id);
+    if (!record) continue;
+    conversations.push({
+      id: record.id,
+      title: record.title,
+      updatedAt: record.updatedAt,
+      messageCount: record.messages.length,
+    });
+  }
+  conversations.sort(
+    (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)
+  );
+  return { conversations };
+});
+
+ipcMain.handle("conversations-get", async (event, id: string) => {
+  const record = await readConversation(id);
+  if (!record) return null;
+  return {
+    id: record.id,
+    title: record.title,
+    updatedAt: record.updatedAt,
+    messages: record.messages,
+  };
+});
+
+ipcMain.handle("conversations-save", async (event, args: any) => {
+  const { id: rawId, title, messages } = args || {};
+  const titleNorm = normalizeConversationTitle(title);
+  const messagesNorm = normalizeConversationMessages(messages);
+  let id: string;
+  if (rawId !== undefined && rawId !== null && rawId !== "") {
+    if (!isValidConversationId(rawId)) {
+      throw new Error("Invalid conversation id");
+    }
+    id = rawId;
+  } else {
+    const stamp = Date.now();
+    id = `c${stamp}`;
+    let suffix = 1;
+    while (await conversationIdExists(id)) {
+      id = `c${stamp}-${suffix++}`;
+    }
+  }
+  const updatedAt = Date.now();
+  const record: ConversationRecord = {
+    id,
+    title: titleNorm,
+    updatedAt,
+    messages: messagesNorm,
+  };
+  await ensureConversationsDir();
+  const file = conversationFile(id);
+  await fs.promises.writeFile(file, JSON.stringify(record, null, 2), {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  try {
+    await fs.promises.chmod(file, 0o600);
+  } catch {}
+  return { id, title: titleNorm, updatedAt };
+});
+
+ipcMain.handle("conversations-delete", async (event, id: string) => {
+  if (!isValidConversationId(id)) return { ok: false };
+  try {
+    await fs.promises.unlink(conversationFile(id));
+    return { ok: true };
+  } catch (error: any) {
+    if (error?.code !== "ENOENT") {
+      console.error(
+        "[Conversations] Failed to delete conversation:",
+        id,
+        error?.message || error
+      );
+    }
+    return { ok: false };
   }
 });
 

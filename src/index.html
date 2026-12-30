@@ -598,6 +598,179 @@
         color: #ffffff;
       }
 
+      /* Streaming assistant bubble cursor (slice 4) */
+      .message-content.streaming {
+        white-space: pre-wrap;
+      }
+
+      .stream-cursor {
+        display: inline-block;
+        margin-left: 2px;
+        animation: streamBlink 1s step-end infinite;
+      }
+
+      @keyframes streamBlink {
+        0%,
+        50% {
+          opacity: 1;
+        }
+        50.01%,
+        100% {
+          opacity: 0;
+        }
+      }
+
+      /* Chat tab header: New / History / Activity (slice 4) */
+      #chat-header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        background: #f9fafb;
+        border-bottom: 1px solid #e5e7eb;
+        flex-shrink: 0;
+      }
+
+      .chat-header-btn {
+        padding: 4px 10px;
+        font-size: 12px;
+        border-radius: 6px;
+      }
+
+      #history-panel {
+        display: none;
+        max-height: 220px;
+        overflow-y: auto;
+        background: #ffffff;
+        border-bottom: 1px solid #e5e7eb;
+        padding: 6px;
+        flex-shrink: 0;
+      }
+
+      .history-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        border: 1px solid transparent;
+      }
+
+      .history-item:hover {
+        background: #f3f4f6;
+        border-color: #e5e7eb;
+      }
+
+      .history-info {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+
+      .history-title {
+        font-size: 13px;
+        font-weight: 500;
+        color: #1f2937;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .history-date {
+        font-size: 11px;
+        color: #6b7280;
+        margin-top: 2px;
+      }
+
+      .history-delete {
+        flex: 0 0 auto;
+        width: 22px;
+        height: 22px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+        border: none;
+        border-radius: 4px;
+        background: transparent;
+        color: #6b7280;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+      }
+
+      .history-delete:hover {
+        background: #fee2e2;
+        color: #b91c1c;
+      }
+
+      .history-empty {
+        padding: 8px 10px;
+        font-size: 12px;
+        color: #6b7280;
+      }
+
+      /* Activity log modal (slice 4) — same overlay style as #prompt-modal */
+      #activity-panel {
+        position: fixed;
+        inset: 0;
+        z-index: 20000;
+        background: rgba(0, 0, 0, 0.45);
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+
+      #activity-panel .modal-card {
+        background: #ffffff;
+        border: 1px solid #e5e7eb;
+        border-radius: 12px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+        padding: 20px;
+        width: 720px;
+        max-width: 100%;
+        max-height: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      #activity-panel .modal-title {
+        font-size: 16px;
+        font-weight: 600;
+        color: #1f2937;
+      }
+
+      #activity-log {
+        flex: 1 1 auto;
+        min-height: 120px;
+        max-height: 55vh;
+        overflow: auto;
+        background: #111827;
+        color: #e5e7eb;
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-family: "Courier New", ui-monospace, monospace;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .activity-line {
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+
+      .activity-empty {
+        color: #9ca3af;
+        font-style: italic;
+      }
+
+      #activity-panel .modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+
       /* Dark Mode Styles */
       body.dark-mode #sidebar {
         background: #1e1e1e;
@@ -693,6 +866,39 @@
       body.dark-mode #prompt-modal .modal-card {
         background: #1e1e1e;
         border-color: #333;
+      }
+
+      body.dark-mode #chat-header {
+        background: #252525;
+        border-bottom-color: #333;
+      }
+
+      body.dark-mode #history-panel {
+        background: #1e1e1e;
+        border-bottom-color: #333;
+      }
+
+      body.dark-mode .history-item:hover {
+        background: #2d2d2d;
+        border-color: #444;
+      }
+
+      body.dark-mode .history-title {
+        color: #e0e0e0;
+      }
+
+      body.dark-mode #activity-panel .modal-card {
+        background: #1e1e1e;
+        border-color: #333;
+      }
+
+      body.dark-mode #activity-panel .modal-title {
+        color: #e0e0e0;
+      }
+
+      body.dark-mode #activity-log {
+        background: #0d1117;
+        color: #e0e0e0;
       }
 
       body.dark-mode #prompt-modal .modal-title {
@@ -818,6 +1024,34 @@
 
           <!-- Chat Tab -->
           <div id="chat-tab" class="tab-content">
+            <div id="chat-header">
+              <button
+                class="btn btn-secondary chat-header-btn"
+                id="chat-new-btn"
+                type="button"
+                title="Start a new conversation"
+              >
+                New
+              </button>
+              <button
+                class="btn btn-secondary chat-header-btn"
+                id="chat-history-btn"
+                type="button"
+                title="Saved conversations"
+              >
+                History
+              </button>
+              <div style="flex: 1"></div>
+              <button
+                class="btn btn-secondary chat-header-btn"
+                id="activity-btn"
+                type="button"
+                title="Activity log"
+              >
+                Activity
+              </button>
+            </div>
+            <div id="history-panel" style="display: none"></div>
             <div id="chat-messages"></div>
             <div id="chat-input-container">
               <div style="display: flex; gap: 8px; margin-bottom: 8px">
@@ -1152,6 +1386,22 @@
             Cancel
           </button>
           <button class="btn btn-primary" id="prompt-modal-ok">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Activity log modal (audit tail, read-only) -->
+    <div id="activity-panel" style="display: none">
+      <div class="modal-card">
+        <h3 class="modal-title">Activity log</h3>
+        <div id="activity-log"></div>
+        <div class="modal-actions">
+          <button class="btn btn-secondary" id="activity-refresh-btn" type="button">
+            Refresh
+          </button>
+          <button class="btn btn-secondary" id="activity-close-btn" type="button">
+            Close
+          </button>
         </div>
       </div>
     </div>

@@ -127,6 +127,7 @@ ai-browser/
 
 - **`npm start`**: Build and run the application
 - **`npm run build`**: Compile TypeScript to JavaScript
+- **`npm run typecheck`**: Typecheck without emitting (`tsc --noEmit`)
 - **`npm run dev`**: Build and run in development mode
 - **`npm run watch`**: Watch mode for TypeScript compilation
 - **`npm run clean`**: Remove compiled files
@@ -246,6 +247,39 @@ through its browser tools (`mcp_user_browser_navigate`,
   before running the script in the page
 - Single instance: launching the app again focuses the existing window
 
+### Agent capabilities (slice 4)
+
+- **Permission tiers**: every page tool goes through one permission layer in
+  the main process. `read_only` (`snapshot`, `read_page`, `wait_for`, `scroll`,
+  `hover`, `highlight`, `tabs list`) runs without a dialog; `state_changing`
+  (`click`, `type`, `press_key`, `navigate`, `search`, `go_back`, `go_forward`,
+  `reload`, `select_option`, `tabs new/select/close`) asks for native approval
+  unless auto-approve is on; `sensitive` (`script`) always asks. An approval
+  can be remembered for the session for a `(tool, host)` pair.
+- **Audit log**: every decision (`auto`, `allowed`, `denied`, `allowlisted`,
+  `approval_timeout`) is appended to `userData/audit-log.jsonl` (mode `0600`,
+  rotated to `audit-log.jsonl.1` at 2 MB). Typed text and secret-looking
+  fields are redacted before writing.
+- **Multi-tab**: `window.electronAPI.tabs` (`list`, `create`, `close`,
+  `select`, `onUpdated`) drives tabs backed by `WebContentsView`. Every page
+  tool accepts an optional `tabId` (defaults to the active tab); the `tabs`
+  tool (`{"op":"list"|"new"|"select"|"close"}`) lets the agent manage tabs.
+  Element refs (`e1`, `e2`, …) are per tab and come from a snapshot on it.
+- **Structured action loop**: in agent mode the model replies with a fenced
+  `action` block holding one JSON action object or an array; the renderer runs
+  them through `page.runAction`, feeds the JSON results back, and repeats
+  until the model answers or the step budget runs out. Legacy `[ACTION:...]`
+  tokens still work.
+- **Streaming replies**: the Hermes provider streams `/chat/completions` (SSE)
+  through the `hermes-chat-stream` IPC channel; text deltas render live in the
+  assistant bubble and `hermes-abort` cancels the in-flight request.
+- **Saved conversations**: the chat sidebar has **New** and **History**.
+  Transcripts are stored one JSON file per conversation under
+  `userData/conversations/` (id `c<epochms>`, last 200 messages, title ≤ 80
+  chars, files mode `0600`, ids validated against `^[A-Za-z0-9_-]{1,64}$`).
+- **Activity log**: the **Activity** button shows the tail of the audit log
+  (`page.auditTail()`, last 100 lines) as plain text rows.
+
 ## Examples
 
 ### Example 1: Summarize a News Article
@@ -357,7 +391,7 @@ Modify the prompt templates in `src/renderer.ts`:
 
 - [X] Bookmark management
 - [ ] History tracking
-- [ ] Multiple tabs support
+- [X] Multiple tabs support
 - [ ] Custom prompt templates
 - [ ] Plugin system for extensions
 - [X] Dark mode

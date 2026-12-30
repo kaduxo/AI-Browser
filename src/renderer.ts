@@ -65,6 +65,61 @@ interface TabsAPI {
   onUpdated: (callback: (payload: TabsPayload) => void) => void;
 }
 
+// Slice 4 streaming Hermes bridge (preload gains chatStream/onChunk/abort(requestId)).
+interface HermesChatArgs {
+  baseUrl: string;
+  profile?: string;
+  model?: string;
+  messages: { role: string; content: string }[];
+  temperature?: number;
+  maxTokens?: number;
+}
+
+interface HermesChatResult {
+  content?: string;
+  finishReason?: string;
+  errorCode?: string | null;
+  iterationBudgetExhausted?: boolean;
+}
+
+interface HermesChunkPayload {
+  requestId: string;
+  delta: string;
+}
+
+interface HermesStreamAPI {
+  chat: (args: HermesChatArgs) => Promise<HermesChatResult>;
+  chatStream: (args: HermesChatArgs & { requestId: string }) => Promise<HermesChatResult>;
+  onChunk: (callback: (data: HermesChunkPayload) => void) => void;
+  abort: (requestId?: string) => Promise<unknown>;
+}
+
+// Slice 4 saved conversations bridge.
+interface ConversationSummary {
+  id: string;
+  title: string;
+  updatedAt: string | number;
+  messageCount?: number;
+}
+
+interface ConversationRecord {
+  id: string;
+  title: string;
+  updatedAt: string | number;
+  messages: { role: string; content: string }[];
+}
+
+interface ConversationsAPI {
+  list: () => Promise<{ conversations: ConversationSummary[] }>;
+  get: (id: string) => Promise<ConversationRecord | null>;
+  save: (args: {
+    id?: string;
+    title: string;
+    messages: { role: string; content: string }[];
+  }) => Promise<{ id: string; title: string; updatedAt: string | number }>;
+  remove: (id: string) => Promise<{ ok: boolean }>;
+}
+
 // Approval outcomes reported by the main process (it owns all dialogs now).
 const APPROVAL_ERROR_LABELS: Record<string, string> = {
   user_denied: "denied by user",
@@ -141,6 +196,16 @@ class AIBrowser {
   private agentStopped = false;
   private readonly MAX_AGENT_STEPS = 8;
 
+  // Slice 4: streaming Hermes live bubble + saved conversation state
+  private transcript: Message[] = [];
+  private currentConversationId: string | null = null;
+  private activeRequestId: string | null = null;
+  private hermesRequestCounter = 0;
+  private hermesChunkListenerBound = false;
+  private liveAssistantEl: HTMLElement | null = null;
+  private liveAssistantTextEl: HTMLElement | null = null;
+  private liveAssistantText = "";
+
   constructor() {
     // Load settings from localStorage or use defaults
     this.settings = this.loadSettings();
@@ -154,6 +219,9 @@ class AIBrowser {
     this.setupEventListeners();
     this.setupNavigationHandlers();
     this.setupTabBar();
+    this.setupHermesStreaming();
+    this.setupConversationUI();
+    this.setupActivityUI();
     this.toggleAutoApproveVisibility(); // Set initial visibility
     this.addSystemMessage("AI Browser initialized. Ready to assist!");
   }
@@ -936,11 +1004,456 @@ class AIBrowser {
    */
   private clearChat() {
     this.messages = [];
+    this.transcript = [];
+    this.currentConversationId = null;
+    this.clearLiveAssistant();
     const messagesContainer = document.getElementById("chat-messages");
     if (messagesContainer) {
       messagesContainer.textContent = "";
     }
     this.addSystemMessage("Chat cleared");
+  }
+
+  /**
+   * Resolve the Hermes bridge through unknown so this file compiles even when
+   * preload.ts does not yet expose chatStream/onChunk/abort(requestId).
+   */
+  private hermesApi(): HermesStreamAPI | null {
+    const api = window.electronAPI as unknown as
+      | { hermes?: HermesStreamAPI }
+      | undefined;
+    return api && api.hermes ? api.hermes : null;
+  }
+
+  /**
+   * Resolve the conversations bridge (slice 4, preload may lag behind).
+   */
+  private conversationsApi(): ConversationsAPI | null {
+    const api = window.electronAPI as unknown as
+      | { conversations?: ConversationsAPI }
+      | undefined;
+    return api && api.conversations ? api.conversations : null;
+  }
+
+  /**
+   * Register exactly one hermes-chunk listener for the lifetime of the window.
+   */
+  private setupHermesStreaming() {
+    if (this.hermesChunkListenerBound) return;
+    const api = this.hermesApi();
+    if (!api || typeof api.onChunk !== "function") {
+      console.warn("[Hermes] hermes.onChunk is not available");
+      return;
+    }
+    api.onChunk((data) => this.handleHermesChunk(data));
+    this.hermesChunkListenerBound = true;
+  }
+
+  /**
+   * Append one streamed delta to the live assistant bubble (only for the
+   * request that is currently active).
+   */
+  private handleHermesChunk(data: HermesChunkPayload) {
+    if (!data || typeof data.requestId !== "string") return;
+    if (!this.activeRequestId || data.requestId !== this.activeRequestId) {
+      return;
+    }
+    if (typeof data.delta !== "string" || data.delta.length === 0) return;
+
+    const container = this.ensureLiveAssistantBubble();
+    if (!container || !this.liveAssistantTextEl) return;
+
+    this.liveAssistantText += data.delta;
+    this.liveAssistantTextEl.textContent = this.liveAssistantText;
+    requestAnimationFrame(() => {
+      container.scrollTop = container.scrollHeight;
+    });
+  }
+
+  /**
+   * Create the temporary streaming bubble on first delta. Returns the chat
+   * container so the caller can keep it scrolled to the bottom.
+   */
+  private ensureLiveAssistantBubble(): HTMLElement | null {
+    const container = document.getElementById("chat-messages");
+    if (!container) return null;
+    if (
+      this.liveAssistantEl &&
+      this.liveAssistantTextEl &&
+      this.liveAssistantEl.parentElement === container
+    ) {
+      return container;
+    }
+
+    const messageDiv = document.createElement("div");
+    messageDiv.className = "message assistant";
+
+    const contentDiv = document.createElement("div");
+    contentDiv.className = "message-content streaming";
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "stream-text";
+    contentDiv.appendChild(textSpan);
+
+    const cursor = document.createElement("span");
+    cursor.className = "stream-cursor";
+    cursor.setAttribute("aria-hidden", "true");
+    cursor.textContent = "▍";
+    contentDiv.appendChild(cursor);
+
+    messageDiv.appendChild(contentDiv);
+    container.appendChild(messageDiv);
+
+    this.liveAssistantEl = messageDiv;
+    this.liveAssistantTextEl = textSpan;
+    this.liveAssistantText = "";
+    return container;
+  }
+
+  /**
+   * Remove the temporary streaming bubble (before the final addMessage, or on
+   * error/abort).
+   */
+  private clearLiveAssistant() {
+    if (this.liveAssistantEl && this.liveAssistantEl.parentNode) {
+      this.liveAssistantEl.parentNode.removeChild(this.liveAssistantEl);
+    }
+    this.liveAssistantEl = null;
+    this.liveAssistantTextEl = null;
+    this.liveAssistantText = "";
+  }
+
+  /**
+   * Wire the saved-conversations controls in the chat tab header.
+   */
+  private setupConversationUI() {
+    document.getElementById("chat-new-btn")?.addEventListener("click", () => {
+      this.newConversation();
+    });
+    document
+      .getElementById("chat-history-btn")
+      ?.addEventListener("click", () => {
+        void this.toggleHistoryPanel();
+      });
+  }
+
+  /**
+   * Reset the chat to a fresh, unsaved conversation ("New").
+   */
+  private newConversation() {
+    if (this.isProcessing) return;
+    this.messages = [];
+    this.transcript = [];
+    this.currentConversationId = null;
+    this.clearLiveAssistant();
+    const messagesContainer = document.getElementById("chat-messages");
+    if (messagesContainer) {
+      messagesContainer.textContent = "";
+    }
+    this.hideHistoryPanel();
+    this.addSystemMessage("Started a new conversation");
+  }
+
+  /**
+   * Save the visible transcript after a completed assistant turn.
+   */
+  private async persistConversation(): Promise<void> {
+    const api = this.conversationsApi();
+    if (!api || typeof api.save !== "function") return;
+    const firstUser = this.transcript.find((m) => m.role === "user");
+    if (!firstUser) return;
+
+    const title =
+      firstUser.content.replace(/\s+/g, " ").trim().slice(0, 60) ||
+      "Conversation";
+    const messages = this.transcript
+      .slice(-100)
+      .map((m) => ({ role: m.role as string, content: m.content }));
+
+    try {
+      const saved = await api.save({
+        id: this.currentConversationId ?? undefined,
+        title,
+        messages,
+      });
+      if (saved && typeof saved.id === "string" && saved.id) {
+        this.currentConversationId = saved.id;
+      }
+    } catch (error: any) {
+      console.error("[Conversations] save failed:", error);
+    }
+  }
+
+  /**
+   * Show or hide the saved-conversations list, refreshing it when opened.
+   */
+  private async toggleHistoryPanel(): Promise<void> {
+    const panel = document.getElementById("history-panel");
+    if (!panel) return;
+    const isHidden = panel.style.display === "none" || !panel.style.display;
+    if (!isHidden) {
+      this.hideHistoryPanel();
+      return;
+    }
+    panel.style.display = "block";
+    await this.refreshHistoryList();
+  }
+
+  private hideHistoryPanel() {
+    const panel = document.getElementById("history-panel");
+    if (panel) panel.style.display = "none";
+  }
+
+  /**
+   * Load saved conversation summaries from the main process and render them.
+   */
+  private async refreshHistoryList(): Promise<void> {
+    const panel = document.getElementById("history-panel");
+    if (!panel) return;
+    const api = this.conversationsApi();
+    if (!api || typeof api.list !== "function") {
+      this.renderHistoryList([], "Saved conversations are unavailable.");
+      return;
+    }
+    try {
+      const result = await api.list();
+      const conversations =
+        result && Array.isArray(result.conversations)
+          ? result.conversations
+          : [];
+      this.renderHistoryList(conversations);
+    } catch (error: any) {
+      console.error("[Conversations] list failed:", error);
+      this.renderHistoryList([], "Could not load saved conversations.");
+    }
+  }
+
+  /**
+   * Build the history rows with DOM APIs only (textContent, never innerHTML).
+   */
+  private renderHistoryList(
+    conversations: ConversationSummary[],
+    emptyMessage?: string
+  ) {
+    const panel = document.getElementById("history-panel");
+    if (!panel) return;
+    panel.textContent = "";
+
+    if (conversations.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = emptyMessage || "No saved conversations yet.";
+      panel.appendChild(empty);
+      return;
+    }
+
+    for (const convo of conversations) {
+      if (!convo || typeof convo.id !== "string") continue;
+
+      const row = document.createElement("div");
+      row.className = "history-item";
+      row.dataset.id = convo.id;
+
+      const info = document.createElement("div");
+      info.className = "history-info";
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "history-title";
+      titleEl.textContent = convo.title || "Untitled conversation";
+      info.appendChild(titleEl);
+
+      const dateEl = document.createElement("div");
+      dateEl.className = "history-date";
+      let meta = this.formatHistoryDate(convo.updatedAt);
+      if (typeof convo.messageCount === "number") {
+        meta += `${meta ? " · " : ""}${convo.messageCount} msgs`;
+      }
+      dateEl.textContent = meta;
+      info.appendChild(dateEl);
+      row.appendChild(info);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "history-delete";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete conversation";
+      delBtn.setAttribute("aria-label", "Delete conversation");
+      delBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void this.deleteConversation(convo.id);
+      });
+      row.appendChild(delBtn);
+
+      row.addEventListener("click", () => {
+        void this.loadConversation(convo.id);
+      });
+
+      panel.appendChild(row);
+    }
+  }
+
+  private formatHistoryDate(value: string | number): string {
+    if (value === undefined || value === null || value === "") return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return date.toLocaleString([], {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  /**
+   * Load one saved conversation into the chat (re-rendered via addMessage).
+   */
+  private async loadConversation(id: string): Promise<void> {
+    if (this.isProcessing) return;
+    const api = this.conversationsApi();
+    if (!api || typeof api.get !== "function") return;
+    try {
+      const record = await api.get(id);
+      if (!record || !Array.isArray(record.messages)) return;
+
+      const messages: Message[] = [];
+      for (const raw of record.messages) {
+        if (!raw || typeof raw.content !== "string") continue;
+        const role: Message["role"] =
+          raw.role === "assistant"
+            ? "assistant"
+            : raw.role === "system"
+            ? "system"
+            : "user";
+        messages.push({ role, content: raw.content });
+      }
+
+      this.messages = messages.map((m) => ({ ...m }));
+      this.transcript = messages
+        .filter((m) => m.role !== "system")
+        .map((m) => ({ ...m }));
+
+      const messagesContainer = document.getElementById("chat-messages");
+      if (messagesContainer) {
+        messagesContainer.textContent = "";
+      }
+      this.clearLiveAssistant();
+
+      for (const message of messages) {
+        this.addMessage(message.role, message.content);
+      }
+      if (messages.length === 0 && typeof record.title === "string") {
+        this.addSystemMessage(`Loaded "${record.title}" (empty conversation)`);
+      }
+
+      this.currentConversationId = id;
+      this.hideHistoryPanel();
+    } catch (error: any) {
+      console.error("[Conversations] load failed:", error);
+      this.addSystemMessage(
+        `Could not load conversation: ${error?.message || "unknown error"}`
+      );
+    }
+  }
+
+  /**
+   * Delete a saved conversation, then refresh the history list.
+   */
+  private async deleteConversation(id: string): Promise<void> {
+    const api = this.conversationsApi();
+    if (!api || typeof api.remove !== "function") return;
+    try {
+      await api.remove(id);
+      if (this.currentConversationId === id) {
+        this.currentConversationId = null;
+      }
+      await this.refreshHistoryList();
+    } catch (error: any) {
+      console.error("[Conversations] delete failed:", error);
+      this.addSystemMessage(
+        `Could not delete conversation: ${error?.message || "unknown error"}`
+      );
+    }
+  }
+
+  /**
+   * Wire the activity log button plus the modal's Refresh/Close controls.
+   */
+  private setupActivityUI() {
+    const panel = document.getElementById("activity-panel");
+
+    document.getElementById("activity-btn")?.addEventListener("click", () => {
+      this.openActivityPanel();
+    });
+
+    document
+      .getElementById("activity-refresh-btn")
+      ?.addEventListener("click", () => {
+        void this.refreshActivityLog();
+      });
+
+    document
+      .getElementById("activity-close-btn")
+      ?.addEventListener("click", () => {
+        this.closeActivityPanel();
+      });
+
+    panel?.addEventListener("mousedown", (event) => {
+      if (event.target === panel) this.closeActivityPanel();
+    });
+  }
+
+  private openActivityPanel() {
+    const panel = document.getElementById("activity-panel");
+    if (!panel) return;
+    panel.style.display = "flex";
+    void this.refreshActivityLog();
+  }
+
+  private closeActivityPanel() {
+    const panel = document.getElementById("activity-panel");
+    if (!panel) return;
+    panel.style.display = "none";
+  }
+
+  /**
+   * Render the tail of the main-process audit log as plain monospace rows.
+   */
+  private async refreshActivityLog(): Promise<void> {
+    const container = document.getElementById("activity-log");
+    if (!container) return;
+    container.textContent = "";
+
+    try {
+      const result = await window.electronAPI.page.auditTail();
+      const lines =
+        result && Array.isArray(result.lines)
+          ? result.lines.filter((line): line is string => typeof line === "string")
+          : [];
+
+      if (lines.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "activity-line activity-empty";
+        empty.textContent = "No activity logged yet.";
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const line of lines) {
+        const row = document.createElement("div");
+        row.className = "activity-line";
+        row.textContent = line;
+        container.appendChild(row);
+      }
+      container.scrollTop = container.scrollHeight;
+    } catch (error: any) {
+      console.error("[Activity] auditTail failed:", error);
+      const row = document.createElement("div");
+      row.className = "activity-line activity-empty";
+      row.textContent = `Could not load activity: ${
+        error?.message || "unknown error"
+      }`;
+      container.appendChild(row);
+    }
   }
 
   /**
@@ -1044,6 +1557,9 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
 
     // Add message to conversation history
     this.messages.push({ role: "user", content: prompt });
+    this.transcript.push({ role: "user", content: userMessage });
+
+    let completedAssistantTurn = false;
 
     try {
       // Call AI API
@@ -1052,6 +1568,8 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       // Add assistant response to UI and history
       this.addMessage("assistant", response);
       this.messages.push({ role: "assistant", content: response });
+      this.transcript.push({ role: "assistant", content: response });
+      completedAssistantTurn = true;
 
       // Agent mode: run the bounded action loop
       if (this.agentMode) {
@@ -1070,6 +1588,9 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
     } finally {
       this.isProcessing = false;
       this.hideInterruptButton();
+      if (completedAssistantTurn && this.transcript.length > 0) {
+        await this.persistConversation();
+      }
     }
   }
 
@@ -1091,6 +1612,8 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
   /**
    * Call the Hermes gateway through the main process.
    * The renderer never fetches the gateway and never reads the API key.
+   * Slice 4: streams via hermes-chat-stream; deltas land in a live bubble and
+   * the final content is still returned for the single addMessage call.
    */
   private async callHermesAPI(messages: Message[]): Promise<string> {
     const payload = [
@@ -1098,15 +1621,26 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       ...messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
+    const hermes = this.hermesApi();
+    this.hermesRequestCounter += 1;
+    const requestId = `h${Date.now()}-${this.hermesRequestCounter}`;
+    this.activeRequestId = requestId;
+    this.clearLiveAssistant();
+
     try {
-      const result = await window.electronAPI.hermes.chat({
+      const args: HermesChatArgs = {
         baseUrl: this.settings.hermesBaseUrl || "http://127.0.0.1:8642/v1",
         profile: this.settings.hermesProfile || "",
         model: this.settings.hermesModel || "hermes-agent",
         messages: payload,
         temperature: this.settings.temperature,
         maxTokens: this.settings.maxTokens,
-      });
+      };
+
+      const result =
+        hermes && typeof hermes.chatStream === "function"
+          ? await hermes.chatStream({ ...args, requestId })
+          : await window.electronAPI.hermes.chat(args);
 
       if (result && result.iterationBudgetExhausted) {
         this.addSystemMessage(
@@ -1130,6 +1664,13 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
         throw abortError;
       }
       throw new Error(message);
+    } finally {
+      // Drop the temporary streaming bubble before the final addMessage, on
+      // error, or on abort.
+      this.clearLiveAssistant();
+      if (this.activeRequestId === requestId) {
+        this.activeRequestId = null;
+      }
     }
   }
 
@@ -1466,6 +2007,7 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
 
       this.addMessage("assistant", nextResponse);
       this.messages.push({ role: "assistant", content: nextResponse });
+      this.transcript.push({ role: "assistant", content: nextResponse });
       currentResponse = nextResponse;
     }
 
@@ -1833,8 +2375,16 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
     console.log("[Interrupt] User interrupted operation");
     this.agentStopped = true;
 
-    if (this.settings.provider === "hermes") {
-      window.electronAPI.hermes.abort();
+    const hermes = this.hermesApi();
+    if (this.settings.provider === "hermes" && hermes) {
+      try {
+        const pending = hermes.abort(this.activeRequestId ?? undefined);
+        if (pending && typeof pending.catch === "function") {
+          pending.catch(() => undefined);
+        }
+      } catch (error) {
+        console.error("[Interrupt] Hermes abort failed:", error);
+      }
     }
 
     if (this.currentAbortController) {
@@ -1842,6 +2392,7 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       this.currentAbortController = null;
     }
 
+    this.clearLiveAssistant();
     this.isProcessing = false;
     this.hideInterruptButton();
     this.addSystemMessage("⛔ Operation interrupted by user");

@@ -1,36 +1,41 @@
 name: CI/CD
 
+# Run on every push and every pull request, on all branches.
 on:
   push:
-    branches: [ main, develop ]
   pull_request:
-    branches: [ main, develop ]
 
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         node-version: [18.x, 20.x]
-    
+
     runs-on: ${{ matrix.os }}
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
-    
+
     - name: Setup Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@v4
       with:
         node-version: ${{ matrix.node-version }}
         cache: 'npm'
-    
+
     - name: Install dependencies
       run: npm ci
-    
+
+    # Fatal: typecheck errors fail the job.
+    - name: Typecheck TypeScript
+      run: npm run typecheck
+
+    # Fatal: build errors fail the job.
     - name: Build TypeScript
       run: npm run build
-    
+
     - name: Check for build artifacts
       shell: bash
       run: |
@@ -43,49 +48,58 @@ jobs:
           exit 1
         fi
         echo "Build artifacts verified successfully"
-    
-    - name: Lint TypeScript (if configured)
-      continue-on-error: true
-      run: npm run lint || echo "No lint script configured"
-    
-    - name: Package application (Ubuntu only)
+
+    # Advisory only: the lint script is still a placeholder that exits 0.
+    - name: Lint (advisory)
+      run: npm run lint || true
+
+    # Fatal: packaging must succeed on the reference platform.
+    - name: Package application (Ubuntu, Node 20)
       if: matrix.os == 'ubuntu-latest' && matrix.node-version == '20.x'
-      run: |
-        npm install --save-dev @electron-forge/cli @electron-forge/maker-squirrel @electron-forge/maker-zip @electron-forge/maker-deb @electron-forge/maker-rpm
-        npx electron-forge import || echo "Forge config already exists"
-        npm run package || echo "Package script not configured yet"
-    
-    - name: Test Electron startup (headless)
-      if: matrix.os == 'ubuntu-latest'
+      run: npm run package
+
+    # Smoke test: the app must stay alive for 20 s under Xvfb.
+    - name: Smoke test Electron startup (headless)
+      if: matrix.os == 'ubuntu-latest' && matrix.node-version == '20.x'
+      shell: bash
       run: |
         sudo apt-get update
         sudo apt-get install -y xvfb
-        xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm start &
-        sleep 5
-        pkill -f electron || echo "Electron process check completed"
+        set +e
+        timeout 20s xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" npm start
+        code=$?
+        set -e
+        # timeout exits 124 when the app was still running after 20 s: that is a pass.
+        if [ "$code" -ne 0 ] && [ "$code" -ne 124 ]; then
+          echo "Electron exited early with code $code"
+          exit 1
+        fi
 
   code-quality:
     runs-on: ubuntu-latest
-    
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
-    
+
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
         node-version: '20.x'
         cache: 'npm'
-    
+
     - name: Install dependencies
       run: npm ci
-    
+
+    # Fatal: typecheck errors fail the job.
     - name: Check TypeScript compilation
-      run: npx tsc --noEmit
-    
-    - name: Check for security vulnerabilities
-      run: npm audit --audit-level=moderate || echo "Security audit completed with warnings"
-    
+      run: npm run typecheck
+
+    # Advisory only: audits can report transitive advisories we cannot fix
+    # without an Electron major bump; never let it mask the fatal checks above.
+    - name: Check for security vulnerabilities (advisory)
+      run: npm audit --audit-level=moderate || true
+
     - name: Check package.json validity
       run: node -e "require('./package.json')"
 
@@ -93,7 +107,7 @@ jobs:
     needs: [build-and-test, code-quality]
     runs-on: ubuntu-latest
     if: always()
-    
+
     steps:
     - name: Build Status
       run: |
@@ -103,4 +117,3 @@ jobs:
           echo "❌ Some checks failed"
           exit 1
         fi
-
