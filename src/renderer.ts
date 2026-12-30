@@ -39,16 +39,42 @@ interface Bookmark {
   timestamp: number;
 }
 
+interface AgentAction {
+  tool: string;
+  args: Record<string, unknown>;
+}
+
 // Frontend system prompt sent on Hermes calls only. Hermes layers this on top of
 // its own prompt, so the agent keeps its tools.
-const HERMES_SYSTEM_PROMPT = `You are answering inside AI Browser on the user's laptop.
+function hermesSystemPrompt(agentMode: boolean): string {
+  const base = `You are answering inside AI Browser on the user's laptop.
 Your tools run on the Hermes gateway host. The user's open browser tab on the laptop is controlled by these tools: mcp_user_browser_navigate, mcp_user_browser_read_page, mcp_user_browser_run_script. Use them to move that tab, read that page, or run page script (the user approves each script on their screen). Do not use any other browser tool for the user's open tab.
 The user message may include the open page title, URL, and selected text. Trust that block as the page they are looking at.
-When no browser tool is available, you can instead emit one or more of these tokens, each on its own:
-[ACTION:navigate:https://example.com]
-[ACTION:search:query]
-[ACTION:script:javascript]
-Do not wrap those tokens in quotes or markdown. After the browser runs an action token it will send you the next page. Use your own web tools only for research that is not already the open tab.`;
+Use your own web tools only for research that is not already the open tab.`;
+
+  if (!agentMode) return base;
+
+  return `${base}
+
+Agent Mode is on. To act on the user's browser tab with AI Browser's local tools, emit a fenced action block holding one JSON object (or a JSON array of them):
+\`\`\`action
+{"tool":"navigate","args":{"url":"https://example.com"}}
+\`\`\`
+Local tools (tool + args):
+- navigate {"url": "..."}
+- search {"query": "..."}
+- read_page {}
+- snapshot {} (numbered refs e1, e2, ...; call this before acting on a ref)
+- click {"ref"|"selector"|"text": "..."}
+- type {"ref"|"selector", "text": "...", "clear"?: true, "submit"?: true}
+- press_key {"key": "Enter"}
+- scroll {"direction"?: "up"|"down"|"top"|"bottom"|"intoView", "ref"|"selector"?, "amount"?: 600}
+- wait_for {"text"?, "textGone"?, "selector"?, "urlContains"?, "timeoutMs"?}
+- highlight {"ref"|"selector"}
+- select_option {"ref"|"selector", "value": "..."}
+- script {"script": "..."}
+Each action needs the user's approval unless auto-approve is on. After the actions run you get their JSON results plus the current page URL and title, then you choose the next step or give the final answer. Do not use [ACTION:...] tokens.`;
+}
 
 class AIBrowser {
   private settings: AISettings;
@@ -59,6 +85,9 @@ class AIBrowser {
   private autoApprove = false;
   private currentPageContext: PageContext | null = null;
   private bookmarks: Bookmark[] = [];
+  private agentRunId = 0;
+  private agentStopped = false;
+  private readonly MAX_AGENT_STEPS = 8;
 
   constructor() {
     // Load settings from localStorage or use defaults
@@ -789,15 +818,18 @@ class AIBrowser {
       )}\n\nUser query: ${userMessage}`;
     }
 
-    // Add agent mode instructions
-    if (this.agentMode) {
-      prompt += `\n\nAGENT MODE ACTIVE: You can suggest multiple browser actions in sequence using these formats:
-- To navigate: [ACTION:navigate:https://example.com]
-- To search: [ACTION:search:your search query]
-- To run JavaScript: [ACTION:script:your JavaScript code]
-
-IMPORTANT: When given a multi-step task, suggest ALL steps in your response. Each action will require user approval before execution. 
-Example: If asked to "search and summarize", respond with: "I'll help with that. [ACTION:search:query here]" and then after the search completes, I will continue with the next step.`;
+    // Add agent mode instructions (Hermes gets these in its system prompt)
+    if (this.agentMode && this.settings.provider !== "hermes") {
+      prompt += `\n\nAGENT MODE ACTIVE: to act on the browser, reply with a fenced action block containing one JSON action:
+\`\`\`action
+{"tool":"navigate","args":{"url":"https://example.com"}}
+\`\`\`
+Put one action object per block, or put a JSON array of action objects in one block. Tools and args:
+- navigate {"url"}, search {"query"}, read_page {}, snapshot {}
+- click {"ref"|"selector"|"text"}, type {"ref"|"selector","text","clear"?,"submit"?}, press_key {"key"}
+- scroll {"direction"?,"ref"?,"selector"?,"amount"?}, wait_for {"text"?,"textGone"?,"selector"?,"urlContains"?,"timeoutMs"?}
+- highlight {"ref"|"selector"}, select_option {"ref"|"selector","value"}, script {"script"}
+Refs (e1, e2, ...) come from a snapshot call. Each action needs the user's approval unless auto-approve is on. After your actions run you receive the JSON results plus the current page URL and title, then you give the next step or the final answer.`;
     }
 
     return prompt;
@@ -817,6 +849,9 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
     chatInput.value = "";
     this.isProcessing = true;
     this.showInterruptButton();
+    this.agentStopped = false;
+    this.agentRunId++;
+    const runId = this.agentRunId;
 
     // Build context-aware prompt
     const prompt = await this.buildContextPrompt(userMessage);
@@ -835,9 +870,9 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
       this.addMessage("assistant", response);
       this.messages.push({ role: "assistant", content: response });
 
-      // Check for special commands in agent mode
+      // Agent mode: run the bounded action loop
       if (this.agentMode) {
-        await this.handleAgentResponse(response);
+        await this.runAgentLoop(response, runId);
       }
     } catch (error: any) {
       console.error("[AI] Error:", error);
@@ -876,7 +911,7 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
    */
   private async callHermesAPI(messages: Message[]): Promise<string> {
     const payload = [
-      { role: "system", content: HERMES_SYSTEM_PROMPT },
+      { role: "system", content: hermesSystemPrompt(this.agentMode) },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 
@@ -997,133 +1032,251 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
   }
 
   /**
-   * Handle agent mode responses (check for action suggestions)
+   * Parse the actions a model reply asks for.
+   * Primary protocol: fenced ```action blocks holding a JSON action object or a
+   * JSON array of action objects. Legacy [ACTION:tool:data] tokens still parse
+   * when they sit on their own line (greedy, so ] inside script or URL survives).
    */
-  private async handleAgentResponse(response: string) {
-    // Parse response for action suggestions
-    // Look for patterns like [ACTION:navigate:url], [ACTION:script:code], etc.
+  private parseActions(response: string): AgentAction[] {
+    const actions: AgentAction[] = [];
+    if (!response) return actions;
 
-    const actionPattern = /\[ACTION:(\w+):(.+?)\]/g;
-    const matches = [...response.matchAll(actionPattern)];
+    const blockPattern = /```action[ \t]*\r?\n?([\s\S]*?)```/gi;
+    let stripped = response;
 
-    for (const match of matches) {
-      const actionType = match[1];
-      const actionData = match[2];
+    for (const match of response.matchAll(blockPattern)) {
+      stripped = stripped.replace(match[0], "");
+      const body = (match[1] || "").trim();
+      if (!body) continue;
 
-      let confirmed = this.autoApprove; // Auto-approve if enabled
-
-      // Ask user for confirmation only if auto-approve is disabled
-      if (!this.autoApprove) {
-        confirmed = await window.electronAPI.agent.confirmAction(
-          actionType,
-          actionData
-        );
-      } else {
-        // Show what's being auto-executed
-        const preview =
-          actionData.length > 60
-            ? actionData.substring(0, 60) + "..."
-            : actionData;
-        this.addSystemMessage(`⚡ Auto-executing: ${actionType} → ${preview}`);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        continue;
       }
 
-      if (confirmed) {
-        await this.executeAgentAction(actionType, actionData);
-      } else {
-        this.addSystemMessage(`Agent action "${actionType}" denied by user`);
+      const candidates: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+      for (const candidate of candidates) {
+        const action = this.toAgentAction(candidate);
+        if (action) actions.push(action);
       }
     }
+
+    const legacyPattern = /^\[ACTION:([A-Za-z0-9_]+):(.+)\]\s*$/gm;
+    for (const match of stripped.matchAll(legacyPattern)) {
+      const action = this.legacyTokenToAction(match[1], match[2]);
+      if (action) actions.push(action);
+    }
+
+    return actions;
   }
 
   /**
-   * Execute an agent action
+   * Normalize one parsed JSON value into an action (returns null if unusable)
    */
-  private async executeAgentAction(actionType: string, actionData: string) {
-    console.log(`[Agent] Executing action: ${actionType}`, actionData);
+  private toAgentAction(candidate: unknown): AgentAction | null {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      return null;
+    }
 
-    try {
-      switch (actionType.toLowerCase()) {
-        case "navigate":
-          await window.electronAPI.navigation.navigateTo(actionData);
-          this.addSystemMessage(`Navigated to: ${actionData}`);
-          // Wait for page to load
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          break;
+    const record = candidate as Record<string, unknown>;
+    const rawTool = record.tool ?? record.action ?? record.name;
+    if (typeof rawTool !== "string" || !rawTool.trim()) return null;
 
-        case "script":
-          const result = await window.electronAPI.content.executeScript(
-            actionData
-          );
-          if (result.success) {
-            this.addSystemMessage("Script executed successfully");
-          } else {
-            this.addSystemMessage(`Script execution failed: ${result.error}`);
+    const rawArgs = record.args ?? record.arguments ?? record.input;
+    let args: Record<string, unknown> = {};
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      args = rawArgs as Record<string, unknown>;
+    }
+
+    return { tool: rawTool.trim(), args };
+  }
+
+  /**
+   * Convert a legacy [ACTION:tool:data] token into an action
+   */
+  private legacyTokenToAction(name: string, data: string): AgentAction | null {
+    const tool = name.toLowerCase();
+    switch (tool) {
+      case "navigate":
+        return { tool: "navigate", args: { url: data.trim() } };
+      case "search":
+        return { tool: "search", args: { query: data.trim() } };
+      case "script":
+        return { tool: "script", args: { script: data } };
+      default: {
+        try {
+          const parsed: unknown = JSON.parse(data.trim());
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return { tool, args: parsed as Record<string, unknown> };
           }
-          break;
-
-        case "search":
-          const searchUrl = `https://duckduckgo.com/?q=${encodeURIComponent(
-            actionData
-          )}`;
-          await window.electronAPI.navigation.navigateTo(searchUrl);
-          this.addSystemMessage(`Searching for: ${actionData}`);
-          // Wait for search results to load
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-          break;
-
-        default:
-          this.addSystemMessage(`Unknown agent action: ${actionType}`);
+        } catch {
+          // not JSON args — drop the token
+        }
+        return null;
       }
-
-      // Auto-continue: Ask AI what to do next
-      if (this.agentMode) {
-        await this.continueAgentWorkflow();
-      }
-    } catch (error: any) {
-      console.error("[Agent] Action error:", error);
-      this.addSystemMessage(`Agent action failed: ${error.message}`);
     }
   }
 
   /**
-   * Continue agent workflow after an action
+   * One short line describing an action result for the chat pane
    */
-  private async continueAgentWorkflow() {
-    // Give a moment for page to stabilize
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    // Build context-aware continuation prompt
-    const pageContext = await this.getPageContext(false);
-    let continuePrompt = "Action completed. ";
-
-    if (pageContext) {
-      continuePrompt += `Current page: "${pageContext.title}". `;
+  private describeActionResult(action: AgentAction, result: any): string {
+    if (!result || typeof result !== "object") {
+      return `✗ ${action.tool}: no result`;
     }
 
-    continuePrompt +=
-      "Continue with the next step of the task, or provide results if complete.";
+    if (result.ok === false) {
+      const error = result.error;
+      const reason =
+        (error && typeof error === "object" ? error.code || error.message : error) ||
+        "failed";
+      return `✗ ${action.tool}: ${reason}`;
+    }
 
-    // Add to message history and get AI response
-    this.messages.push({ role: "user", content: continuePrompt });
+    const data = result.data || {};
+    let detail = "";
 
-    try {
-      this.isProcessing = true;
-      this.showInterruptButton();
+    switch (action.tool.toLowerCase()) {
+      case "navigate":
+      case "search":
+        detail = String(data.url || "");
+        break;
+      case "read_page":
+        detail = String(data.title || `${String(data.content || "").length} chars`);
+        break;
+      case "snapshot":
+        detail = `${Array.isArray(data.refs) ? data.refs.length : 0} refs`;
+        break;
+      case "click":
+      case "hover":
+      case "highlight":
+        detail = String(data.clicked || "");
+        break;
+      case "type":
+      case "select_option":
+        detail = String(data.value ?? "").slice(0, 60);
+        break;
+      case "wait_for":
+        detail =
+          data.matched === false
+            ? "timed out"
+            : `matched in ${data.elapsedMs ?? 0} ms`;
+        break;
+      case "script":
+        detail = String(JSON.stringify(data.result) || "").slice(0, 80);
+        break;
+      default:
+        detail = String(data.url || data.title || "");
+    }
 
-      const response = await this.callAI(this.messages);
-      this.addMessage("assistant", response);
-      this.messages.push({ role: "assistant", content: response });
+    detail = detail.replace(/\s+/g, " ").trim();
+    if (detail.length > 80) detail = `${detail.slice(0, 80)}...`;
 
-      // Check for more actions
-      await this.handleAgentResponse(response);
-    } catch (error: any) {
-      if (error.name !== "AbortError") {
-        this.addSystemMessage(`Error continuing workflow: ${error.message}`);
+    return detail ? `✓ ${action.tool} → ${detail}` : `✓ ${action.tool}`;
+  }
+
+  /**
+   * Bounded agent loop: run the parsed actions, feed the JSON results back to
+   * the model, and repeat until it stops asking for actions or the step budget
+   * runs out. Interrupt stops it via agentStopped / agentRunId.
+   */
+  private async runAgentLoop(response: string, runId: number): Promise<void> {
+    let currentResponse = response;
+
+    for (let step = 0; step < this.MAX_AGENT_STEPS; step++) {
+      if (this.agentStopped || runId !== this.agentRunId) return;
+
+      const actions = this.parseActions(currentResponse);
+      if (actions.length === 0) return;
+
+      const results: Array<Record<string, unknown>> = [];
+
+      for (const action of actions) {
+        if (this.agentStopped || runId !== this.agentRunId) return;
+
+        const confirmed = this.autoApprove
+          ? true
+          : await window.electronAPI.agent.confirmAction(
+              action.tool,
+              JSON.stringify(action.args)
+            );
+
+        if (!confirmed) {
+          results.push({
+            tool: action.tool,
+            ok: false,
+            error: "denied by user",
+          });
+          this.addSystemMessage(`✗ ${action.tool}: denied by user`);
+          continue;
+        }
+
+        try {
+          const result: any = await window.electronAPI.page.runAction(
+            action.tool,
+            action.args
+          );
+          const record: Record<string, unknown> =
+            result && typeof result === "object"
+              ? (result as Record<string, unknown>)
+              : {
+                  ok: false,
+                  error: { code: "internal", message: "No result from browser" },
+                };
+          if (typeof record.tool !== "string") record.tool = action.tool;
+          results.push(record);
+          this.addSystemMessage(this.describeActionResult(action, record));
+        } catch (error: any) {
+          const message = error?.message || "action failed";
+          console.error("[Agent] Action error:", error);
+          results.push({ tool: action.tool, ok: false, error: message });
+          this.addSystemMessage(`✗ ${action.tool}: ${message}`);
+        }
       }
-    } finally {
-      this.isProcessing = false;
-      this.hideInterruptButton();
+
+      if (this.agentStopped || runId !== this.agentRunId) return;
+
+      let url = this.currentPageContext?.url ?? "";
+      let title = this.currentPageContext?.title ?? "";
+      for (const record of results) {
+        const info = record as { url?: unknown; title?: unknown };
+        if (typeof info.url === "string" && info.url) url = info.url;
+        if (typeof info.title === "string" && info.title) title = info.title;
+      }
+
+      let resultsJson = JSON.stringify(results, null, 2);
+      if (resultsJson.length > 6000) {
+        resultsJson = `${resultsJson.slice(0, 6000)}\n... (truncated)`;
+      }
+
+      const followUp = [
+        "Action results:",
+        resultsJson,
+        "",
+        `Current page: "${title}" (${url})`,
+        "",
+        "Continue the task. To run another step, reply with a fenced action block:",
+        "```action",
+        '{"tool":"snapshot","args":{}}',
+        "```",
+        "Otherwise give the final answer.",
+      ].join("\n");
+
+      this.messages.push({ role: "user", content: followUp });
+
+      const nextResponse = await this.callAI(this.messages);
+      if (this.agentStopped || runId !== this.agentRunId) return;
+
+      this.addMessage("assistant", nextResponse);
+      this.messages.push({ role: "assistant", content: nextResponse });
+      currentResponse = nextResponse;
     }
+
+    if (this.agentStopped || runId !== this.agentRunId) return;
+    if (this.parseActions(currentResponse).length === 0) return;
+    this.addSystemMessage("Agent stopped: step limit reached");
   }
 
   /**
@@ -1299,8 +1452,8 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
    * Write a file using Electron dialog
    */
   private async writeFile() {
-    // Get content from chat or prompt user
-    const content = prompt("Enter content to write to file:");
+    // Get content from the in-app modal
+    const content = await this.showInputModal("Enter content to write to file:");
     if (!content) return;
 
     try {
@@ -1321,7 +1474,9 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
    * Prompt for and execute a script on the current page
    */
   private async executeScriptPrompt() {
-    const script = prompt("Enter JavaScript to execute on the current page:");
+    const script = await this.showInputModal(
+      "Enter JavaScript to execute on the current page:"
+    );
     if (!script) return;
 
     try {
@@ -1390,6 +1545,73 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
   }
 
   /**
+   * Ask the user for a block of text with the in-app modal.
+   * Resolves to the text on OK, or null when cancelled (Cancel, Escape, backdrop).
+   */
+  private showInputModal(title: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      const overlay = document.getElementById("prompt-modal");
+      const titleEl = document.getElementById("prompt-modal-title");
+      const input = document.getElementById(
+        "prompt-modal-input"
+      ) as HTMLTextAreaElement | null;
+      const okBtn = document.getElementById("prompt-modal-ok");
+      const cancelBtn = document.getElementById("prompt-modal-cancel");
+
+      if (!overlay || !input || !okBtn || !cancelBtn) {
+        console.error("[Modal] Prompt modal elements missing");
+        resolve(null);
+        return;
+      }
+
+      if (titleEl) titleEl.textContent = title;
+      input.value = "";
+      overlay.style.display = "flex";
+      input.focus();
+
+      let settled = false;
+
+      function finish(value: string | null) {
+        if (settled) return;
+        settled = true;
+        overlay!.style.display = "none";
+        okBtn!.removeEventListener("click", onOk);
+        cancelBtn!.removeEventListener("click", onCancel);
+        input!.removeEventListener("keydown", onKeyDown);
+        overlay!.removeEventListener("mousedown", onOverlayMouseDown);
+        resolve(value);
+      }
+
+      function onOk() {
+        finish(input!.value);
+      }
+
+      function onCancel() {
+        finish(null);
+      }
+
+      function onKeyDown(e: KeyboardEvent) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          finish(null);
+        } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          finish(input!.value);
+        }
+      }
+
+      function onOverlayMouseDown(e: MouseEvent) {
+        if (e.target === overlay) finish(null);
+      }
+
+      okBtn.addEventListener("click", onOk);
+      cancelBtn.addEventListener("click", onCancel);
+      input.addEventListener("keydown", onKeyDown);
+      overlay.addEventListener("mousedown", onOverlayMouseDown);
+    });
+  }
+
+  /**
    * Show the interrupt button
    */
   private showInterruptButton() {
@@ -1414,6 +1636,7 @@ Example: If asked to "search and summarize", respond with: "I'll help with that.
    */
   private interruptCurrentOperation() {
     console.log("[Interrupt] User interrupted operation");
+    this.agentStopped = true;
 
     if (this.settings.provider === "hermes") {
       window.electronAPI.hermes.abort();

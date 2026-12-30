@@ -225,22 +225,163 @@ function normalizeTargetUrl(url: string): string {
   return targetUrl;
 }
 
-async function navigateToUrl(url: string): Promise<string | null> {
-  if (!browserView) return null;
-  const targetUrl = normalizeTargetUrl(url);
-  await browserView.webContents.loadURL(targetUrl);
-  return browserView.webContents.getURL();
+const NAVIGATION_TIMEOUT_MS = 30_000;
+
+type BrowserWebContents = BrowserView["webContents"];
+
+type NavigateResult = { ok: boolean; url: string; title: string };
+
+type LoadOutcome = { ok: boolean; timedOut: boolean; error?: string };
+
+/**
+ * Run `trigger` and wait until the page finished loading.
+ * Resolves on did-finish-load (or did-navigate-in-page for same-document
+ * navigations), on a main-frame load failure, or after `timeoutMs`.
+ * ERR_ABORTED (redirects, replaced loads, downloads) gets a short grace
+ * period instead of failing outright.
+ */
+function awaitPageLoad(
+  wc: BrowserWebContents,
+  timeoutMs: number,
+  trigger: () => void
+): Promise<LoadOutcome> {
+  return new Promise<LoadOutcome>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      if (graceTimer !== null) clearTimeout(graceTimer);
+      timer = null;
+      graceTimer = null;
+      wc.removeListener("did-finish-load", onFinish);
+      wc.removeListener("did-navigate-in-page", onInPage);
+      wc.removeListener("did-fail-load", onFail);
+    };
+
+    const done = (outcome: LoadOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    function onFinish(): void {
+      done({ ok: true, timedOut: false });
+    }
+
+    function onInPage(): void {
+      done({ ok: true, timedOut: false });
+    }
+
+    function onFail(
+      event: unknown,
+      errorCode: number,
+      errorDescription: string,
+      validatedURL: string,
+      isMainFrame: boolean
+    ): void {
+      if (isMainFrame === false) return;
+      if (errorCode === -3) {
+        // ERR_ABORTED: redirect, replaced navigation or a download.
+        if (graceTimer === null) {
+          graceTimer = setTimeout(
+            () => done({ ok: true, timedOut: false }),
+            1500
+          );
+        }
+        return;
+      }
+      done({
+        ok: false,
+        timedOut: false,
+        error: errorDescription || "load failed (" + errorCode + ")",
+      });
+    }
+
+    wc.on("did-finish-load", onFinish);
+    wc.on("did-navigate-in-page", onInPage);
+    wc.on("did-fail-load", onFail);
+    timer = setTimeout(
+      () => done({ ok: false, timedOut: true, error: "navigation timed out" }),
+      timeoutMs
+    );
+
+    try {
+      trigger();
+    } catch (error: any) {
+      done({
+        ok: false,
+        timedOut: false,
+        error: error?.message || String(error),
+      });
+    }
+  });
 }
 
-ipcMain.handle("navigate-to", async (event, url: string) => {
-  if (!browserView) return;
-  try {
-    await navigateToUrl(url);
-  } catch (error: any) {
-    // ERR_ABORTED on redirects is normal; log the rest
-    console.error("[Nav] loadURL failed:", error?.message || error);
+async function navigateInternal(
+  url: string
+): Promise<{ ok: boolean; url: string; title: string; error?: ActionError }> {
+  if (!browserView) {
+    return {
+      ok: false,
+      url: "",
+      title: "",
+      error: { code: "no_page", message: "no browser view" },
+    };
   }
-});
+
+  const targetUrl = normalizeTargetUrl(url);
+  const wc = browserView.webContents;
+  const outcome = await awaitPageLoad(wc, NAVIGATION_TIMEOUT_MS, () => {
+    wc.loadURL(targetUrl).catch((error: any) => {
+      // ERR_ABORTED on redirects is normal; log the rest
+      console.error("[Nav] loadURL failed:", error?.message || error);
+    });
+  });
+
+  let finalUrl = "";
+  let title = "";
+  try {
+    finalUrl = wc.getURL() || "";
+    title = wc.getTitle() || "";
+  } catch {
+    finalUrl = "";
+    title = "";
+  }
+
+  if (outcome.ok) return { ok: true, url: finalUrl, title };
+  if (outcome.timedOut) {
+    return {
+      ok: false,
+      url: finalUrl,
+      title,
+      error: {
+        code: "navigation_timeout",
+        message: `Navigation timed out after ${NAVIGATION_TIMEOUT_MS / 1000}s`,
+      },
+    };
+  }
+  return {
+    ok: false,
+    url: finalUrl,
+    title,
+    error: { code: "internal", message: outcome.error || "navigation failed" },
+  };
+}
+
+/**
+ * Navigate the browser view and wait for the page to finish loading (30 s cap).
+ */
+async function navigateToUrl(url: string): Promise<NavigateResult> {
+  const result = await navigateInternal(url);
+  return { ok: result.ok, url: result.url, title: result.title };
+}
+
+ipcMain.handle("navigate-to", async (event, url: string) =>
+  navigateToUrl(url)
+);
 
 ipcMain.handle("navigate-back", async () => {
   if (browserView?.webContents.canGoBack()) {
@@ -363,6 +504,1280 @@ async function confirmAndRunScript(script: string): Promise<{
 
 ipcMain.handle("execute-script", async (event, script: string) =>
   confirmAndRunScript(script)
+);
+
+/**
+ * Page tool layer (slice 1)
+ * Snapshot refs + a single action runner shared by IPC `page-action` and the
+ * remote `POST /v1/tool` endpoint.
+ */
+
+type ActionError = { code: string; message: string };
+type ActionOk = { ok: true; tool: string; url?: string; title?: string; data?: any };
+type ActionErr = { ok: false; tool: string; error: ActionError };
+type PageAction = ActionOk | ActionErr;
+
+type SnapshotRef = {
+  ref: string;
+  role: string;
+  name: string;
+  tag: string;
+  value?: string;
+  href?: string;
+  box: { x: number; y: number; w: number; h: number };
+};
+
+type SnapshotOk = {
+  ok: true;
+  snapshotId: string;
+  url: string;
+  title: string;
+  refs: SnapshotRef[];
+  text: string;
+  textLength: number;
+};
+type SnapshotErr = { ok: false; error: ActionError };
+type SnapshotResult = SnapshotOk | SnapshotErr;
+
+type RawSnapshot = {
+  refs?: SnapshotRef[];
+  text?: string;
+  textLength?: number;
+  url?: string;
+  title?: string;
+};
+
+type ScriptResult = {
+  found?: boolean;
+  tag?: string;
+  name?: string;
+  ref?: string;
+  clicked?: string;
+  value?: string;
+  submitted?: boolean;
+  direction?: string;
+  y?: number;
+  notSelect?: boolean;
+  optionMissing?: boolean;
+};
+
+type WaitProbe = {
+  selector?: boolean | null;
+  text?: boolean | null;
+  textGone?: boolean | null;
+};
+
+type PageAccessOk = { ok: true; wc: BrowserWebContents; url: string; title: string };
+type PageAccessErr = { ok: false; error: ActionError };
+type PageAccess = PageAccessOk | PageAccessErr;
+
+// Snapshot bookkeeping: refs are only valid for the snapshot that issued them.
+let snapshotCounter = 0;
+let currentSnapshotId = "";
+let lastSnapshotRefs: string[] = [];
+
+const KEY_CODES: Record<string, string> = {
+  enter: "Enter",
+  return: "Enter",
+  tab: "Tab",
+  escape: "Escape",
+  esc: "Escape",
+  backspace: "Backspace",
+  delete: "Delete",
+  arrowup: "Up",
+  arrowdown: "Down",
+  arrowleft: "Left",
+  arrowright: "Right",
+  pageup: "PageUp",
+  pagedown: "PageDown",
+  home: "Home",
+  end: "End",
+  space: "Space",
+};
+
+/**
+ * Helpers injected into the page before every tool script.
+ */
+const PAGE_JS_BASE = String.raw`
+var __hSelector = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"], [contenteditable="true"], [onclick], summary';
+function __hNorm(value) {
+  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+}
+function __hInteractive() {
+  return Array.prototype.slice.call(document.querySelectorAll(__hSelector));
+}
+function __hVisible(el) {
+  if (!el) return false;
+  var rects = el.getClientRects();
+  if (!rects || rects.length === 0) return false;
+  var rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  var style = null;
+  try { style = window.getComputedStyle(el); } catch (err) { style = null; }
+  if (style) {
+    if (style.visibility === 'hidden' || style.display === 'none') return false;
+    var opacity = parseFloat(style.opacity);
+    if (!isNaN(opacity) && opacity === 0) return false;
+  }
+  return true;
+}
+function __hName(el) {
+  if (!el) return '';
+  var aria = el.getAttribute('aria-label');
+  if (aria && __hNorm(aria)) return __hNorm(aria).slice(0, 80);
+  var placeholder = el.getAttribute('placeholder');
+  if (placeholder && __hNorm(placeholder)) return __hNorm(placeholder).slice(0, 80);
+  var alt = el.getAttribute('alt');
+  if (alt && __hNorm(alt)) return __hNorm(alt).slice(0, 80);
+  var inner = '';
+  try { inner = __hNorm(el.innerText || ''); } catch (err) { inner = ''; }
+  if (inner) return inner.slice(0, 80);
+  var title = el.getAttribute('title');
+  if (title && __hNorm(title)) return __hNorm(title).slice(0, 80);
+  var value = '';
+  try { value = el.value == null ? '' : String(el.value); } catch (err) { value = ''; }
+  return __hNorm(value).slice(0, 80);
+}
+function __hRefEl(ref) {
+  if (!ref) return null;
+  var safe = String(ref).replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safe) return null;
+  return document.querySelector('[data-hermes-ref="' + safe + '"]');
+}
+function __hResolve(args) {
+  if (args && args.ref) return __hRefEl(args.ref);
+  if (args && args.selector) {
+    try { return document.querySelector(args.selector); } catch (err) { return null; }
+  }
+  if (args && args.text) {
+    var needle = String(args.text).toLowerCase();
+    var list = __hInteractive();
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (!__hVisible(el)) continue;
+      var name = __hName(el);
+      var bodyText = '';
+      try { bodyText = __hNorm(el.innerText || el.textContent || ''); } catch (err) { bodyText = ''; }
+      var hay = (name + ' ' + bodyText).toLowerCase();
+      if (hay.indexOf(needle) !== -1) return el;
+    }
+  }
+  return null;
+}
+`;
+
+const SNAPSHOT_JS = String.raw`
+var MAX_ELEMENTS = 200;
+var maxText = 8000;
+var wantedMax = __a ? __a.maxText : null;
+if (typeof wantedMax === 'number' && isFinite(wantedMax)) {
+  maxText = Math.max(1, Math.min(20000, Math.floor(wantedMax)));
+}
+function __sRole(el, tag) {
+  var explicit = String(el.getAttribute('role') || '').toLowerCase();
+  if (explicit === 'button' || explicit === 'link' || explicit === 'checkbox' || explicit === 'radio' || explicit === 'tab') return explicit;
+  if (tag === 'a') return 'link';
+  if (tag === 'button' || tag === 'summary') return 'button';
+  if (tag === 'select') return 'combobox';
+  if (tag === 'textarea') return 'textbox';
+  if (tag === 'input') {
+    var inputType = String(el.getAttribute('type') || 'text').toLowerCase();
+    if (inputType === 'checkbox') return 'checkbox';
+    if (inputType === 'radio') return 'radio';
+    if (inputType === 'submit' || inputType === 'button' || inputType === 'reset' || inputType === 'image') return 'button';
+    return 'textbox';
+  }
+  var editable = false;
+  try { editable = el.isContentEditable === true || String(el.getAttribute('contenteditable') || '').toLowerCase() === 'true'; } catch (err) { editable = false; }
+  if (editable) return 'textbox';
+  if (el.hasAttribute && el.hasAttribute('onclick')) return 'button';
+  return 'generic';
+}
+var staleRefs = document.querySelectorAll('[data-hermes-ref]');
+for (var s = 0; s < staleRefs.length; s++) staleRefs[s].removeAttribute('data-hermes-ref');
+var candidates = document.querySelectorAll(__hSelector);
+var refs = [];
+for (var i = 0; i < candidates.length; i++) {
+  if (refs.length >= MAX_ELEMENTS) break;
+  var el = candidates[i];
+  if (!__hVisible(el)) continue;
+  var tag = String(el.tagName || '').toLowerCase();
+  var ref = 'e' + (refs.length + 1);
+  el.setAttribute('data-hermes-ref', ref);
+  var rect = el.getBoundingClientRect();
+  var entry = {
+    ref: ref,
+    role: __sRole(el, tag),
+    name: __hName(el),
+    tag: tag,
+    box: { x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) }
+  };
+  if (tag === 'a') {
+    var href = String(el.getAttribute('href') || '');
+    if (href) entry.href = href;
+  }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    var fieldType = String(el.getAttribute('type') || '').toLowerCase();
+    if (fieldType !== 'password' && fieldType !== 'hidden') {
+      var val = '';
+      try { val = el.value == null ? '' : String(el.value); } catch (err) { val = ''; }
+      if (val) entry.value = val.slice(0, 200);
+    }
+  } else {
+    var contentVal = '';
+    try { contentVal = el.isContentEditable ? __hNorm(el.textContent || '') : ''; } catch (err) { contentVal = ''; }
+    if (contentVal) entry.value = contentVal.slice(0, 200);
+  }
+  refs.push(entry);
+}
+var fullText = '';
+if (document.body) {
+  try { fullText = __hNorm(document.body.innerText || document.body.textContent || ''); } catch (err) { fullText = ''; }
+}
+return {
+  refs: refs,
+  text: fullText.slice(0, maxText),
+  textLength: fullText.length,
+  url: String(location.href || ''),
+  title: String(document.title || '')
+};
+`;
+
+const CLICK_JS = String.raw`
+var el = __hResolve(__a);
+if (!el) return { found: false };
+try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) { try { el.scrollIntoView(); } catch (err2) {} }
+if (typeof el.click === 'function') {
+  el.click();
+} else {
+  el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+}
+var tag = String(el.tagName || '').toLowerCase();
+var label = __hName(el);
+var ref = el.getAttribute('data-hermes-ref') || '';
+var clicked = (ref ? ref + ' ' : '') + tag + (label ? ' "' + label + '"' : '');
+return { found: true, clicked: clicked, tag: tag, name: label, ref: ref };
+`;
+
+const TYPE_JS = String.raw`
+var el = __hResolve({ ref: __a.ref, selector: __a.selector });
+if (!el) return { found: false };
+try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) {}
+try { el.focus({ preventScroll: true }); } catch (err) { try { el.focus(); } catch (err2) {} }
+var text = __a.text == null ? '' : String(__a.text);
+var clear = __a.clear === true;
+var editable = false;
+try { editable = el.isContentEditable === true || String(el.getAttribute('contenteditable') || '').toLowerCase() === 'true'; } catch (err) { editable = false; }
+var tag = String(el.tagName || '').toLowerCase();
+var value = '';
+if (editable) {
+  var currentText = String(el.textContent || '');
+  value = clear ? text : currentText + text;
+  el.textContent = value;
+  try {
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    var selection = window.getSelection();
+    if (selection) { selection.removeAllRanges(); selection.addRange(range); }
+  } catch (err) {}
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+} else {
+  var existing = '';
+  try { existing = el.value == null ? '' : String(el.value); } catch (err) { existing = ''; }
+  value = clear ? text : existing + text;
+  var proto = null;
+  if (tag === 'textarea' && window.HTMLTextAreaElement) proto = window.HTMLTextAreaElement.prototype;
+  else if (tag === 'input' && window.HTMLInputElement) proto = window.HTMLInputElement.prototype;
+  var applied = false;
+  if (proto) {
+    var descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (descriptor && typeof descriptor.set === 'function') {
+      try { descriptor.set.call(el, value); applied = true; } catch (err) { applied = false; }
+    }
+  }
+  if (!applied) { try { el.value = value; } catch (err) {} }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+}
+var finalValue = value;
+if (editable) finalValue = String(el.textContent || '');
+else { try { finalValue = el.value == null ? value : String(el.value); } catch (err) { finalValue = value; } }
+if (__a.submit === true) {
+  var form = null;
+  try { form = el.form || (el.closest ? el.closest('form') : null); } catch (err) { form = null; }
+  if (form && typeof form.requestSubmit === 'function') {
+    try { form.requestSubmit(); } catch (err) {}
+  } else {
+    try {
+      var keyInit = { key: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+      el.dispatchEvent(new KeyboardEvent('keydown', keyInit));
+      el.dispatchEvent(new KeyboardEvent('keypress', keyInit));
+      el.dispatchEvent(new KeyboardEvent('keyup', keyInit));
+    } catch (err) {}
+  }
+}
+return {
+  found: true,
+  value: finalValue,
+  submitted: __a.submit === true,
+  tag: tag,
+  name: __hName(el),
+  ref: el.getAttribute('data-hermes-ref') || ''
+};
+`;
+
+const HOVER_JS = String.raw`
+var el = __hResolve({ ref: __a.ref, selector: __a.selector });
+if (!el) return { found: false };
+try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) {}
+try { el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true, view: window })); } catch (err) {}
+try { el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true, view: window })); } catch (err) {}
+try { el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, view: window })); } catch (err) {}
+return {
+  found: true,
+  tag: String(el.tagName || '').toLowerCase(),
+  name: __hName(el),
+  ref: el.getAttribute('data-hermes-ref') || ''
+};
+`;
+
+const SCROLL_JS = String.raw`
+var direction = String(__a.direction || 'down').toLowerCase();
+var amount = 600;
+if (typeof __a.amount === 'number' && isFinite(__a.amount)) amount = Math.abs(__a.amount);
+if (direction === 'intoview') {
+  var el = __hResolve({ ref: __a.ref, selector: __a.selector });
+  if (!el) return { found: false };
+  try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) { try { el.scrollIntoView(); } catch (err2) {} }
+  return {
+    found: true,
+    direction: direction,
+    y: Math.round(window.scrollY || 0),
+    tag: String(el.tagName || '').toLowerCase(),
+    name: __hName(el),
+    ref: el.getAttribute('data-hermes-ref') || ''
+  };
+}
+if (direction === 'top') {
+  window.scrollTo(0, 0);
+} else if (direction === 'bottom') {
+  var doc = document.documentElement;
+  var height = Math.max(
+    document.body ? document.body.scrollHeight : 0,
+    document.body ? document.body.offsetHeight : 0,
+    doc ? doc.scrollHeight : 0
+  );
+  window.scrollTo(0, height);
+} else if (direction === 'up') {
+  window.scrollBy(0, -amount);
+} else {
+  window.scrollBy(0, amount);
+}
+return { found: true, direction: direction, y: Math.round(window.scrollY || 0) };
+`;
+
+const SELECT_JS = String.raw`
+var el = __hResolve({ ref: __a.ref, selector: __a.selector });
+if (!el) return { found: false };
+var tag = String(el.tagName || '').toLowerCase();
+if (tag !== 'select') {
+  return {
+    found: true,
+    notSelect: true,
+    tag: tag,
+    name: __hName(el),
+    ref: el.getAttribute('data-hermes-ref') || ''
+  };
+}
+var wanted = __a.value == null ? '' : String(__a.value);
+var options = el.options ? Array.prototype.slice.call(el.options) : [];
+var target = null;
+for (var i = 0; i < options.length; i++) {
+  if (String(options[i].value) === wanted) { target = options[i]; break; }
+}
+if (!target) {
+  var wantedLower = wanted.toLowerCase();
+  for (var j = 0; j < options.length; j++) {
+    var label = __hNorm(options[j].textContent || options[j].label || '');
+    if (label === wanted || label.toLowerCase() === wantedLower) { target = options[j]; break; }
+  }
+}
+if (!target) {
+  return {
+    found: true,
+    notSelect: false,
+    optionMissing: true,
+    tag: tag,
+    name: __hName(el),
+    value: '',
+    ref: el.getAttribute('data-hermes-ref') || ''
+  };
+}
+try {
+  var descriptor = window.HTMLSelectElement ? Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value') : null;
+  if (descriptor && typeof descriptor.set === 'function') descriptor.set.call(el, target.value);
+  else el.value = target.value;
+} catch (err) { try { el.value = target.value; } catch (err2) {} }
+try { target.selected = true; } catch (err) {}
+el.dispatchEvent(new Event('input', { bubbles: true }));
+el.dispatchEvent(new Event('change', { bubbles: true }));
+return {
+  found: true,
+  notSelect: false,
+  optionMissing: false,
+  tag: tag,
+  name: __hName(el),
+  value: String(el.value == null ? '' : el.value),
+  ref: el.getAttribute('data-hermes-ref') || ''
+};
+`;
+
+const HIGHLIGHT_JS = String.raw`
+var el = __hResolve({ ref: __a.ref, selector: __a.selector });
+if (!el) return { found: false };
+try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) {}
+var prevOutline = el.style.outline;
+var prevOffset = el.style.outlineOffset;
+el.style.outline = '3px solid red';
+el.style.outlineOffset = '2px';
+setTimeout(function () {
+  try {
+    el.style.outline = prevOutline;
+    el.style.outlineOffset = prevOffset;
+  } catch (err) {}
+}, 3000);
+return {
+  found: true,
+  tag: String(el.tagName || '').toLowerCase(),
+  name: __hName(el),
+  ref: el.getAttribute('data-hermes-ref') || ''
+};
+`;
+
+const WAIT_PROBE_JS = String.raw`
+var out = { selector: null, text: null, textGone: null };
+if (__a.selector) {
+  try { out.selector = !!document.querySelector(__a.selector); } catch (err) { out.selector = false; }
+}
+var body = document.body ? String(document.body.innerText || document.body.textContent || '') : '';
+if (__a.text) {
+  out.text = body.toLowerCase().indexOf(String(__a.text).toLowerCase()) !== -1;
+}
+if (__a.textGone) {
+  out.textGone = body.toLowerCase().indexOf(String(__a.textGone).toLowerCase()) === -1;
+}
+return out;
+`;
+
+function buildPageCall(body: string, args: Record<string, unknown>): string {
+  const payload = JSON.stringify(args || {});
+  return `(function(__a){\n${PAGE_JS_BASE}\n${body}\n})(${payload})`;
+}
+
+function actionError(tool: string, code: string, message: string): ActionErr {
+  return { ok: false, tool, error: { code, message } };
+}
+
+function getStringArg(args: Record<string, unknown>, key: string): string {
+  const value = args[key];
+  return typeof value === "string" ? value : "";
+}
+
+function getNumberArg(
+  args: Record<string, unknown>,
+  key: string,
+  fallback: number
+): number {
+  const value = args[key];
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return fallback;
+}
+
+function getBoolArg(
+  args: Record<string, unknown>,
+  key: string,
+  fallback: boolean
+): boolean {
+  const value = args[key];
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+  }
+  return fallback;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+function pageAccess(): PageAccess {
+  if (!browserView) {
+    return { ok: false, error: { code: "no_page", message: "no browser view" } };
+  }
+  let url = "";
+  try {
+    url = browserView.webContents.getURL() || "";
+  } catch {
+    url = "";
+  }
+  if (!url || url === "about:blank") {
+    return { ok: false, error: { code: "no_page", message: "no page loaded" } };
+  }
+  let title = "";
+  try {
+    title = browserView.webContents.getTitle() || "";
+  } catch {
+    title = "";
+  }
+  return { ok: true, wc: browserView.webContents, url, title };
+}
+
+function checkSnapshotArg(args: Record<string, unknown>): ActionError | null {
+  const snapshotId = getStringArg(args, "snapshotId").trim();
+  if (snapshotId && snapshotId !== currentSnapshotId) {
+    return {
+      code: "stale_ref",
+      message: `Snapshot ${snapshotId} is stale; current snapshot is ${
+        currentSnapshotId || "none"
+      }`,
+    };
+  }
+  return null;
+}
+
+function refError(ref: string): ActionError | null {
+  if (!/^e\d+$/.test(ref)) {
+    return {
+      code: "invalid_args",
+      message: `Invalid ref "${ref}" (expected e1, e2, ...)`,
+    };
+  }
+  if (!currentSnapshotId) {
+    return {
+      code: "stale_ref",
+      message: "No snapshot yet — take a snapshot first",
+    };
+  }
+  if (lastSnapshotRefs.indexOf(ref) === -1) {
+    return {
+      code: "element_not_found",
+      message: `Ref ${ref} is not in the current snapshot — take a new snapshot`,
+    };
+  }
+  return null;
+}
+
+function missError(ref: string, selector: string, text: string): ActionError {
+  if (ref) {
+    return {
+      code: "stale_ref",
+      message: `Ref ${ref} is no longer on the page — take a new snapshot`,
+    };
+  }
+  if (selector) {
+    return {
+      code: "element_not_found",
+      message: `No element matches selector "${selector}"`,
+    };
+  }
+  return {
+    code: "element_not_found",
+    message: `No interactive element matches text "${text.trim()}"`,
+  };
+}
+
+async function execInPage(script: string, timeoutMs: number = 15000): Promise<any> {
+  const view = browserView;
+  if (!view) return Promise.reject(new Error("no browser view"));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const result: any = await Promise.race([
+      view.webContents.executeJavaScript(script),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("page script timed out")),
+          timeoutMs
+        );
+      }),
+    ]);
+    return result;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/**
+ * Perceive the page: tag visible interactive elements with data-hermes-ref
+ * (e1, e2, ... in DOM order) and return refs + visible text.
+ */
+async function takePageSnapshot(args?: {
+  maxText?: number;
+}): Promise<SnapshotResult> {
+  const access = pageAccess();
+  if (!access.ok) return { ok: false, error: access.error };
+
+  const maxTextRaw =
+    args && typeof args.maxText === "number" && Number.isFinite(args.maxText)
+      ? args.maxText
+      : 8000;
+  const maxText = Math.min(Math.max(Math.floor(maxTextRaw), 1), 20000);
+
+  let data: RawSnapshot | null = null;
+  try {
+    data = (await execInPage(
+      buildPageCall(SNAPSHOT_JS, { maxText }),
+      15000
+    )) as RawSnapshot | null;
+  } catch (error: any) {
+    return {
+      ok: false,
+      error: { code: "internal", message: error?.message || "snapshot failed" },
+    };
+  }
+  if (!data) {
+    return {
+      ok: false,
+      error: { code: "internal", message: "Snapshot returned no data" },
+    };
+  }
+
+  snapshotCounter += 1;
+  const snapshotId = `s${snapshotCounter}`;
+  currentSnapshotId = snapshotId;
+
+  const refs: SnapshotRef[] = Array.isArray(data.refs) ? data.refs : [];
+  lastSnapshotRefs = refs.map((entry) => entry.ref);
+
+  const text = typeof data.text === "string" ? data.text : "";
+  const textLength =
+    typeof data.textLength === "number" ? data.textLength : text.length;
+  const title = typeof data.title === "string" && data.title ? data.title : access.title;
+  const url = typeof data.url === "string" && data.url ? data.url : access.url;
+
+  return { ok: true, snapshotId, url, title, refs, text, textLength };
+}
+
+/**
+ * Single entry point for page tools: used by IPC `page-action` and the remote
+ * `POST /v1/tool` endpoint.
+ */
+async function runPageAction(
+  tool: string,
+  args?: Record<string, unknown>
+): Promise<PageAction> {
+  const name = typeof tool === "string" ? tool.trim() : "";
+  if (!name) return actionError("", "invalid_args", "tool is required");
+
+  const a: Record<string, unknown> =
+    args && typeof args === "object" && !Array.isArray(args)
+      ? (args as Record<string, unknown>)
+      : {};
+
+  try {
+    switch (name) {
+      case "navigate": {
+        const url = getStringArg(a, "url").trim();
+        if (!url) return actionError(name, "invalid_args", "url is required");
+        const result = await navigateInternal(url);
+        if (!result.ok) {
+          return actionError(
+            name,
+            result.error?.code || "internal",
+            result.error?.message || "navigation failed"
+          );
+        }
+        return {
+          ok: true,
+          tool: name,
+          url: result.url,
+          title: result.title,
+          data: { url: result.url, title: result.title },
+        };
+      }
+
+      case "search": {
+        const query = getStringArg(a, "query").trim();
+        if (!query) {
+          return actionError(name, "invalid_args", "query is required");
+        }
+        const target = `https://duckduckgo.com/?q=${encodeURIComponent(query)}`;
+        const result = await navigateInternal(target);
+        if (!result.ok) {
+          return actionError(
+            name,
+            result.error?.code || "internal",
+            result.error?.message || "navigation failed"
+          );
+        }
+        return {
+          ok: true,
+          tool: name,
+          url: result.url,
+          title: result.title,
+          data: { url: result.url, title: result.title, query },
+        };
+      }
+
+      case "go_back":
+      case "go_forward": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const canMove =
+          name === "go_back" ? wc.canGoBack() : wc.canGoForward();
+        if (!canMove) {
+          return {
+            ok: true,
+            tool: name,
+            url: access.url,
+            title: access.title,
+            data: { url: access.url, title: access.title, moved: false },
+          };
+        }
+        const outcome = await awaitPageLoad(wc, NAVIGATION_TIMEOUT_MS, () => {
+          if (name === "go_back") wc.goBack();
+          else wc.goForward();
+        });
+        let url = access.url;
+        let title = access.title;
+        try {
+          url = wc.getURL() || url;
+          title = wc.getTitle() || title;
+        } catch {
+          /* keep previous values */
+        }
+        if (outcome.timedOut) {
+          return actionError(name, "navigation_timeout", "Navigation timed out");
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { url, title, moved: true },
+        };
+      }
+
+      case "reload": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const outcome = await awaitPageLoad(wc, NAVIGATION_TIMEOUT_MS, () => {
+          wc.reload();
+        });
+        let url = access.url;
+        let title = access.title;
+        try {
+          url = wc.getURL() || url;
+          title = wc.getTitle() || title;
+        } catch {
+          /* keep previous values */
+        }
+        if (outcome.timedOut) {
+          return actionError(name, "navigation_timeout", "Reload timed out");
+        }
+        return { ok: true, tool: name, url, title, data: { url, title } };
+      }
+
+      case "read_page": {
+        const page = await extractPageContent();
+        if (!page) {
+          return actionError(name, "no_page", "no page loaded");
+        }
+        return {
+          ok: true,
+          tool: name,
+          url: page.url,
+          title: page.title,
+          data: { url: page.url, title: page.title, content: page.content },
+        };
+      }
+
+      case "snapshot": {
+        const snap = await takePageSnapshot({
+          maxText: getNumberArg(a, "maxText", 8000),
+        });
+        if (!snap.ok) {
+          return actionError(name, snap.error.code, snap.error.message);
+        }
+        return {
+          ok: true,
+          tool: name,
+          url: snap.url,
+          title: snap.title,
+          data: {
+            snapshotId: snap.snapshotId,
+            url: snap.url,
+            title: snap.title,
+            refs: snap.refs,
+            text: snap.text,
+            textLength: snap.textLength,
+          },
+        };
+      }
+
+      case "click": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        const text = getStringArg(a, "text");
+        const snapErr = checkSnapshotArg(a);
+        if (snapErr) return actionError(name, snapErr.code, snapErr.message);
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        if (!ref && !selector && !text.trim()) {
+          return actionError(
+            name,
+            "invalid_args",
+            "ref, selector or text is required"
+          );
+        }
+        const res = (await execInPage(
+          buildPageCall(CLICK_JS, { ref, selector, text: text.trim() })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, text);
+          return actionError(name, miss.code, miss.message);
+        }
+        await sleep(300);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: {
+            clicked: res.clicked || res.name || res.tag || "",
+            url,
+            title,
+          },
+        };
+      }
+
+      case "type": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        const textValue = a["text"];
+        if (typeof textValue !== "string") {
+          return actionError(name, "invalid_args", "text is required");
+        }
+        const clear = getBoolArg(a, "clear", false);
+        const submit = getBoolArg(a, "submit", false);
+        const snapErr = checkSnapshotArg(a);
+        if (snapErr) return actionError(name, snapErr.code, snapErr.message);
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        if (!ref && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "ref or selector is required"
+          );
+        }
+        const res = (await execInPage(
+          buildPageCall(TYPE_JS, { ref, selector, text: textValue, clear, submit })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, "");
+          return actionError(name, miss.code, miss.message);
+        }
+        await sleep(submit ? 500 : 200);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: {
+            value: res.value || "",
+            url,
+            title,
+            submitted: res.submitted === true,
+          },
+        };
+      }
+
+      case "press_key": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const rawKey = getStringArg(a, "key").trim();
+        if (!rawKey) {
+          return actionError(name, "invalid_args", "key is required");
+        }
+        const mapped = KEY_CODES[rawKey.toLowerCase()];
+        const keyCode =
+          mapped || (rawKey.length === 1 ? rawKey.toUpperCase() : rawKey);
+        const wc = access.wc;
+        wc.sendInputEvent({ type: "keyDown", keyCode });
+        wc.sendInputEvent({ type: "keyUp", keyCode });
+        await sleep(200);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { key: rawKey, keyCode, url, title },
+        };
+      }
+
+      case "scroll": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const allowed = ["up", "down", "top", "bottom", "intoview"];
+        const direction =
+          getStringArg(a, "direction").trim().toLowerCase() || "down";
+        if (allowed.indexOf(direction) === -1) {
+          return actionError(
+            name,
+            "invalid_args",
+            `direction must be one of ${allowed.join(", ")}`
+          );
+        }
+        const amount = Math.abs(getNumberArg(a, "amount", 600));
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        if (direction === "intoview" && !ref && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "scroll intoView needs ref or selector"
+          );
+        }
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        const res = (await execInPage(
+          buildPageCall(SCROLL_JS, { direction, amount, ref, selector })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, "");
+          return actionError(name, miss.code, miss.message);
+        }
+        await sleep(150);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: {
+            direction,
+            y: typeof res.y === "number" ? res.y : 0,
+            url,
+            title,
+          },
+        };
+      }
+
+      case "hover": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        if (!ref && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "ref or selector is required"
+          );
+        }
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        const res = (await execInPage(
+          buildPageCall(HOVER_JS, { ref, selector })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, "");
+          return actionError(name, miss.code, miss.message);
+        }
+        await sleep(150);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { hovered: res.name || res.tag || "", url, title },
+        };
+      }
+
+      case "select_option": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        const value = a["value"];
+        if (typeof value !== "string") {
+          return actionError(name, "invalid_args", "value is required");
+        }
+        if (!ref && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "ref or selector is required"
+          );
+        }
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        const res = (await execInPage(
+          buildPageCall(SELECT_JS, { ref, selector, value })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, "");
+          return actionError(name, miss.code, miss.message);
+        }
+        if (res.notSelect) {
+          return actionError(
+            name,
+            "invalid_args",
+            `Element is not a <select> (tag: ${res.tag || "unknown"})`
+          );
+        }
+        if (res.optionMissing) {
+          return actionError(
+            name,
+            "element_not_found",
+            `No <option> matches "${value}"`
+          );
+        }
+        await sleep(150);
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { value: res.value || "", url, title },
+        };
+      }
+
+      case "highlight": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const ref = getStringArg(a, "ref").trim();
+        const selector = getStringArg(a, "selector").trim();
+        if (!ref && !selector) {
+          return actionError(
+            name,
+            "invalid_args",
+            "ref or selector is required"
+          );
+        }
+        if (ref) {
+          const err = refError(ref);
+          if (err) return actionError(name, err.code, err.message);
+        }
+        const res = (await execInPage(
+          buildPageCall(HIGHLIGHT_JS, { ref, selector })
+        )) as ScriptResult | null;
+        if (!res || !res.found) {
+          const miss = missError(ref, selector, "");
+          return actionError(name, miss.code, miss.message);
+        }
+        let url = wc.getURL() || "";
+        let title = wc.getTitle() || "";
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { highlighted: res.name || res.tag || "", url, title },
+        };
+      }
+
+      case "wait_for": {
+        const access = pageAccess();
+        if (!access.ok) {
+          return actionError(name, access.error.code, access.error.message);
+        }
+        const wc = access.wc;
+        const text = getStringArg(a, "text").trim();
+        const textGone = getStringArg(a, "textGone").trim();
+        const selector = getStringArg(a, "selector").trim();
+        const urlContains = getStringArg(a, "urlContains").trim();
+        if (!text && !textGone && !selector && !urlContains) {
+          return actionError(
+            name,
+            "invalid_args",
+            "text, textGone, selector or urlContains is required"
+          );
+        }
+        const requested = getNumberArg(a, "timeoutMs", 10000);
+        const timeoutMs = Math.min(
+          Math.max(requested > 0 ? requested : 10000, 250),
+          30000
+        );
+        const started = Date.now();
+        let matched = false;
+        for (;;) {
+          let probe: WaitProbe | null = null;
+          if (text || textGone || selector) {
+            try {
+              probe = (await execInPage(
+                buildPageCall(WAIT_PROBE_JS, {
+                  text,
+                  textGone,
+                  selector,
+                }),
+                5000
+              )) as WaitProbe | null;
+            } catch {
+              probe = null;
+            }
+          }
+          let currentUrl = "";
+          try {
+            currentUrl = wc.getURL() || "";
+          } catch {
+            currentUrl = "";
+          }
+          let allMatch = true;
+          if (selector) allMatch = allMatch && !!probe && probe.selector === true;
+          if (text) allMatch = allMatch && !!probe && probe.text === true;
+          if (textGone) allMatch = allMatch && !!probe && probe.textGone === true;
+          if (urlContains) {
+            allMatch =
+              allMatch &&
+              currentUrl.toLowerCase().indexOf(urlContains.toLowerCase()) !== -1;
+          }
+          if (allMatch) {
+            matched = true;
+            break;
+          }
+          if (Date.now() - started >= timeoutMs) break;
+          await sleep(250);
+        }
+        const elapsedMs = Date.now() - started;
+        let url = "";
+        let title = "";
+        try {
+          url = wc.getURL() || "";
+          title = wc.getTitle() || "";
+        } catch {
+          url = "";
+          title = "";
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { matched, elapsedMs, url, title },
+        };
+      }
+
+      case "script": {
+        const script = getStringArg(a, "script");
+        if (!script.trim()) {
+          return actionError(name, "invalid_args", "script is required");
+        }
+        const result = await confirmAndRunScript(script);
+        if (!result.success) {
+          const message = result.error || "Script failed";
+          if (message === "User cancelled") {
+            return actionError(name, "user_cancelled", "User cancelled");
+          }
+          if (message === "No browser view") {
+            return actionError(name, "no_page", "no browser view");
+          }
+          return actionError(name, "internal", message);
+        }
+        let url = "";
+        let title = "";
+        if (browserView) {
+          try {
+            url = browserView.webContents.getURL() || "";
+            title = browserView.webContents.getTitle() || "";
+          } catch {
+            url = "";
+            title = "";
+          }
+        }
+        return {
+          ok: true,
+          tool: name,
+          url,
+          title,
+          data: { result: result.result, url, title },
+        };
+      }
+
+      default:
+        return actionError(name, "unknown_tool", `Unknown tool: ${name}`);
+    }
+  } catch (error: any) {
+    return actionError(name, "internal", error?.message || String(error));
+  }
+  return actionError(name, "internal", "Unhandled tool state");
+}
+
+ipcMain.handle("page-snapshot", async (event, args?: { maxText?: number }) => {
+  try {
+    return await takePageSnapshot(args);
+  } catch (error: any) {
+    const result: SnapshotResult = {
+      ok: false,
+      error: { code: "internal", message: error?.message || String(error) },
+    };
+    return result;
+  }
+});
+
+ipcMain.handle(
+  "page-action",
+  async (event, tool: string, args?: Record<string, unknown>) =>
+    runPageAction(tool, args)
 );
 
 // File operations (with user approval)
@@ -833,9 +2248,12 @@ function startRemoteControl(): void {
     const pathname = (req.url || "").split("?")[0];
     try {
       if (req.method === "GET" && pathname === "/v1/page") {
-        const page = await extractPageContent();
-        if (!page) return finish(503, { error: "no page loaded" });
-        return finish(200, page);
+        const result = await runPageAction("read_page", {});
+        if (result.ok) return finish(200, result.data);
+        if (result.error.code === "no_page") {
+          return finish(503, { error: "no page loaded" });
+        }
+        return finish(500, { error: result.error.message });
       }
 
       if (req.method === "POST" && pathname === "/v1/navigate") {
@@ -849,9 +2267,22 @@ function startRemoteControl(): void {
         if (!parsed || typeof parsed.url !== "string" || !parsed.url.trim()) {
           return finish(400, { error: "url is required" });
         }
-        const finalUrl = await navigateToUrl(parsed.url);
-        if (finalUrl === null) return finish(503, { error: "no browser view" });
-        return finish(200, { ok: true, url: finalUrl });
+        const result = await runPageAction("navigate", { url: parsed.url });
+        if (result.ok) {
+          const dataUrl =
+            result.data && typeof result.data.url === "string"
+              ? result.data.url
+              : "";
+          const finalUrl = dataUrl || result.url || "";
+          return finish(200, { ok: true, url: finalUrl });
+        }
+        if (result.error.code === "no_page") {
+          return finish(503, { error: "no browser view" });
+        }
+        if (result.error.code === "invalid_args") {
+          return finish(400, { error: result.error.message });
+        }
+        return finish(500, { error: result.error.message });
       }
 
       if (req.method === "POST" && pathname === "/v1/script") {
@@ -869,8 +2300,54 @@ function startRemoteControl(): void {
         ) {
           return finish(400, { error: "script is required" });
         }
-        const result = await confirmAndRunScript(parsed.script);
-        return finish(200, result);
+        const result = await runPageAction("script", { script: parsed.script });
+        if (result.ok) {
+          return finish(200, {
+            success: true,
+            result: result.data ? result.data.result : undefined,
+          });
+        }
+        return finish(200, {
+          success: false,
+          error:
+            result.error.code === "user_cancelled"
+              ? "User cancelled"
+              : result.error.message,
+        });
+      }
+
+      if (req.method === "POST" && pathname === "/v1/tool") {
+        const raw = await readRequestBody(req);
+        let parsed: any = {};
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch {
+          return finish(400, { error: "invalid JSON" });
+        }
+        const toolName =
+          parsed && typeof parsed.tool === "string" ? parsed.tool.trim() : "";
+        const toolArgs: Record<string, unknown> =
+          parsed &&
+          parsed.args &&
+          typeof parsed.args === "object" &&
+          !Array.isArray(parsed.args)
+            ? (parsed.args as Record<string, unknown>)
+            : {};
+        const result = await runPageAction(toolName, toolArgs);
+        const envelope: {
+          ok: boolean;
+          data?: any;
+          error?: ActionError;
+          snapshotId: string;
+          dialogs: any[];
+        } = {
+          ok: result.ok,
+          snapshotId: currentSnapshotId || "",
+          dialogs: [],
+        };
+        if (result.ok) envelope.data = result.data;
+        else envelope.error = result.error;
+        return finish(200, envelope);
       }
 
       return finish(404, { error: "not found" });

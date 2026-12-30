@@ -5,9 +5,41 @@
 
 import { contextBridge, ipcRenderer } from "electron";
 
+// Shared page tool types (mirror the main-process contract)
+export type PageRef = {
+  ref: string;
+  role: string;
+  name: string;
+  tag: string;
+  value?: string;
+  href?: string;
+  box: { x: number; y: number; w: number; h: number };
+};
+
+export type SnapshotResult =
+  | {
+      ok: true;
+      snapshotId: string;
+      url: string;
+      title: string;
+      refs: PageRef[];
+      text: string;
+      textLength: number;
+    }
+  | { ok: false; error: { code: string; message: string } };
+
+export type PageActionError = { code: string; message: string };
+
+export type PageActionResult =
+  | { ok: true; tool: string; url?: string; title?: string; data?: any }
+  | { ok: false; tool: string; error: PageActionError };
+
+export type NavigateResult = { ok: boolean; url: string; title: string };
+
 // Navigation API
 const navigationAPI = {
-  navigateTo: (url: string) => ipcRenderer.invoke("navigate-to", url),
+  navigateTo: (url: string): Promise<NavigateResult> =>
+    ipcRenderer.invoke("navigate-to", url),
   navigateBack: () => ipcRenderer.invoke("navigate-back"),
   navigateForward: () => ipcRenderer.invoke("navigate-forward"),
   reload: () => ipcRenderer.invoke("reload-page"),
@@ -34,6 +66,16 @@ const contentAPI = {
   getSelectedText: () => ipcRenderer.invoke("get-selected-text"),
   executeScript: (script: string) =>
     ipcRenderer.invoke("execute-script", script),
+};
+
+// Page automation API (snapshot refs + shared tool actions)
+const pageAPI = {
+  snapshot: (args?: { maxText?: number }): Promise<SnapshotResult> =>
+    ipcRenderer.invoke("page-snapshot", args),
+  runAction: (
+    tool: string,
+    args?: Record<string, unknown>
+  ): Promise<PageActionResult> => ipcRenderer.invoke("page-action", tool, args),
 };
 
 // File system API (with dialogs)
@@ -83,6 +125,7 @@ const hermesAPI = {
 contextBridge.exposeInMainWorld("electronAPI", {
   navigation: navigationAPI,
   content: contentAPI,
+  page: pageAPI,
   file: fileAPI,
   shell: shellAPI,
   agent: agentAPI,
@@ -94,6 +137,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 export interface ElectronAPI {
   navigation: typeof navigationAPI;
   content: typeof contentAPI;
+  page: typeof pageAPI;
   file: typeof fileAPI;
   shell: typeof shellAPI;
   agent: typeof agentAPI;
