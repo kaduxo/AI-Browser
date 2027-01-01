@@ -240,6 +240,8 @@ const pageAPI = {
     args?: Record<string, unknown>,
     opts?: { auto?: boolean }
   ): Promise<PageActionResult> => ipcRenderer.invoke("page-action", tool, args, opts),
+  setAutoApprove: (enabled: boolean): Promise<{ ok: boolean; autoApprove: boolean }> =>
+    ipcRenderer.invoke("auto-approve-set", enabled),
   auditTail: (): Promise<{ lines: string[] }> =>
     ipcRenderer.invoke("page-audit-tail"),
 };

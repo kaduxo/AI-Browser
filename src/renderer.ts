@@ -690,7 +690,7 @@ const I18N: Record<Lang, Record<string, string>> = {
     "toolbar.interrupt": "⛔ INTERRUPT",
     "toolbar.agentMode": "Agent Mode",
     "toolbar.autoApprove": "Auto-Approve",
-    "toolbar.autoApproveTitle": "Let AI execute actions without asking for confirmation",
+    "toolbar.autoApproveTitle": "Let AI execute browser actions (local or Hermes agent) without asking for confirmation - scripts and uploads always ask",
     "toolbar.help": "Help (?)",
     "toolbar.helpTitle": "Help and keyboard shortcuts",
     "toolbar.theme": "Cycle theme",
@@ -851,7 +851,7 @@ const I18N: Record<Lang, Record<string, string>> = {
     "toolbar.interrupt": "⛔ INTERROMPER",
     "toolbar.agentMode": "Modo agente",
     "toolbar.autoApprove": "Aprovação automática",
-    "toolbar.autoApproveTitle": "Deixar a IA executar ações sem pedir confirmação",
+    "toolbar.autoApproveTitle": "Deixar a IA executar ações no navegador (local ou agente Hermes) sem pedir confirmação - scripts e uploads continuam a perguntar",
     "toolbar.help": "Ajuda (?)",
     "toolbar.helpTitle": "Ajuda e atalhos de teclado",
     "toolbar.theme": "Mudar tema",
@@ -1045,42 +1045,56 @@ function approvalErrorCode(result: unknown): string | null {
 
 // Frontend system prompt sent on Hermes calls only. Hermes layers this on top of
 // its own prompt, so the agent keeps its tools.
-function hermesSystemPrompt(agentMode: boolean): string {
-  const base = `You are answering inside AI Browser on the user's laptop.
-Your tools run on the Hermes gateway host. The user's open browser tab on the laptop is controlled by these tools: mcp_user_browser_navigate, mcp_user_browser_read_page, mcp_user_browser_run_script. Use them to move that tab, read that page, or run page script (the user approves each script on their screen). Do not use any other browser tool for the user's open tab.
-The user message may include the open page title, URL, and selected text. Trust that block as the page they are looking at.
-Use your own web tools only for research that is not already the open tab.`;
+function hermesSystemPrompt(agentMode: boolean, autoApprove = false): string {
+  const base = `You are Hermes, running inside the user's AI Browser app on their laptop - not in a terminal. The user is chatting with you in the browser's side panel, and every tool call you make is shown live in that chat.
 
-  if (!agentMode) return base;
+The user's real browser tabs are controlled by your mcp__user_browser__* tools (19). They act on the active tab unless you pass tabId; every page tool accepts an optional tabId.
+- mcp__user_browser__tabs {"op": "list"|"new"|"select"|"close", "tabId"?, "url"?} - list/open/select/close tabs (each tab has its own snapshot refs)
+- mcp__user_browser__navigate {"url"} - go to a URL in the tab
+- mcp__user_browser__search {"query"} - web search in the tab
+- mcp__user_browser__read_page {} - ALL visible text of the page (headings, paragraphs, links, inputs). Use this first; if text is not in read_page it is not on the page.
+- mcp__user_browser__snapshot {} - numbered refs (e1, e2, ...) for interactive elements; call before clicking/typing by ref
+- mcp__user_browser__click {"ref"|"selector"|"text"}
+- mcp__user_browser__type {"ref"|"selector", "text", "clear"?, "submit"?}
+- mcp__user_browser__hover {"ref"|"selector"|"text"}
+- mcp__user_browser__press_key {"key"}
+- mcp__user_browser__scroll {"direction"?: "up"|"down"|"top"|"bottom"|"intoView", "ref"|"selector"?, "amount"?}
+- mcp__user_browser__wait_for {"text"?, "textGone"?, "selector"?, "urlContains"?, "timeoutMs"?}
+- mcp__user_browser__highlight {"ref"|"selector"}
+- mcp__user_browser__select_option {"ref"|"selector", "value"}
+- mcp__user_browser__find {"text"?, "selector"?} - search visible text or CSS matches
+- mcp__user_browser__screenshot {"ref"?} - saves a PNG and returns its path
+- mcp__user_browser__console {"clear"?, "limit"?} / mcp__user_browser__network {"filter"?, "limit"?}
+- mcp__user_browser__upload_file {"ref", "path"} - attaches a local file
+- mcp__user_browser__run_script {"script"} - runs JS in the page (the user approves it on screen)
+
+These tools are deferred: load the ones you need once with tool_search / tool_describe, then invoke them with tool_call using the exact mcp__user_browser__* names. Page JS dialogs (alert/confirm/prompt) are auto-handled; file uploads and scripts always ask the user.
+The user message may include a Context block with the open page title, URL and selected text - trust it as the page the user is looking at.
+
+Act like a skilled human browsing the web, directly in the real tab in front of the user:
+- Start from what is open: read_page or snapshot first, then decide.
+- To do something: snapshot -> pick a ref (or selector / visible text) -> click or type -> wait_for or read_page to confirm -> next step. Re-snapshot after the page changes.
+- Explore a site like a person would: check the nav, open promising links (use tabs for new tabs), scroll, open products/FAQs/contact, read prices and details, compare, note what matters.
+- Be fast: batch independent tool calls in the same turn, do not re-read the page after an obvious success, avoid loops and unnecessary screenshots (prefer read_page / find). Keep text between tool calls to one short sentence, and make the final answer concise with concrete findings (names, prices, URLs) plus what you did.
+- Never call mcp__user_browser__run_script or mcp__user_browser__upload_file unless the user explicitly asks for them: both stop and wait for the user to approve on screen. Everything else (navigate, tabs, read_page, snapshot, click, type, press_key, scroll, find, wait_for, select_option) is enough to browse any site.
+- Stop as soon as the task is done: once you have the answer or the page is in the requested state, reply. No extra screenshots or confirmation steps.
+- Never claim you cannot access or control the browser: these tools ARE the browser. Never emit fenced action blocks or [ACTION] tokens - your mcp__user_browser__* tools are the only action path. Use your own web tools only for research outside the open tab.`;
+
+  const approval = autoApprove
+    ? "Auto-Approve is ON: your navigate / click / type / tabs / scroll actions run instantly with no dialog."
+    : "Auto-Approve is OFF: state-changing actions (navigate, click, type, ...) ask the user for approval on screen unless that site was already allowed.";
+
+  if (!agentMode) {
+    return `${base}
+
+${approval}
+Agent Mode is off: answer the user's question, and act on the browser when they ask you to.`;
+  }
 
   return `${base}
 
-Agent Mode is on. To act on the user's browser tab with AI Browser's local tools, emit a fenced action block holding one JSON object (or a JSON array of them):
-\`\`\`action
-{"tool":"navigate","args":{"url":"https://example.com"}}
-\`\`\`
-Local tools (tool + args):
-- navigate {"url": "..."}
-- search {"query": "..."}
-- read_page {}
-- snapshot {} (numbered refs e1, e2, ...; call this before acting on a ref)
-- click {"ref"|"selector"|"text": "..."}
-- type {"ref"|"selector", "text": "...", "clear"?: true, "submit"?: true}
-- press_key {"key": "Enter"}
-- scroll {"direction"?: "up"|"down"|"top"|"bottom"|"intoView", "ref"|"selector"?, "amount"?: 600}
-- wait_for {"text"?, "textGone"?, "selector"?, "urlContains"?, "timeoutMs"?}
-- highlight {"ref"|"selector"}
-- select_option {"ref"|"selector", "value": "..."}
-- find {"text"?, "selector"?, "limit"?} (search visible text or a CSS selector; selector matches get refs)
-- screenshot {"ref"?} (saves a PNG to disk; the result returns its path)
-- console {"clear"?, "limit"?} (recent page console messages)
-- network {"filter"?, "limit"?} (recent page network requests)
-- upload_file {"ref", "path"} (absolute path to a local file; always asks the user)
-- script {"script": "..."}
-- tabs {"op": "list"|"new"|"select"|"close", "tabId"?: "t1", "url"?: "..."} (list/new/select/close browser tabs; each tab has its own snapshot refs)
-Every page tool (navigate, search, read_page, snapshot, click, type, press_key, scroll, wait_for, highlight, select_option, find, screenshot, console, network, upload_file, script) also accepts an optional "tabId" argument; when omitted it targets the active tab.
-Page JS dialogs (alert/confirm/prompt) are auto-handled: alerts are dismissed, confirms accepted, prompts accepted with an empty string; each is reported in the "dialogs" field of the next action result.
-Each action needs the user's approval unless auto-approve is on. After the actions run you get their JSON results plus the current page URL and title, then you choose the next step or give the final answer. Do not use [ACTION:...] tokens.`;
+${approval}
+Agent Mode is on: drive the browser proactively, step after step, until the user's task is actually done in the browser. Check each step's result, recover from failures yourself, and stop only to report findings or when you need a decision or approval from the user.`;
 }
 
 class AIBrowser {
@@ -1249,6 +1263,10 @@ class AIBrowser {
         ) as HTMLInputElement;
         if (autoToggle) autoToggle.checked = false;
       }
+      if (!this.agentMode) {
+        this.saveAutoApprove();
+        this.syncAutoApproveToMain();
+      }
     });
 
     // Auto-Approve toggle
@@ -1258,6 +1276,7 @@ class AIBrowser {
     autoApproveToggle?.addEventListener("change", (e) => {
       this.autoApprove = (e.target as HTMLInputElement).checked;
       this.saveAutoApprove();
+      this.syncAutoApproveToMain();
       this.addSystemMessage(
         this.autoApprove
           ? "⚡ Auto-Approve enabled! AI will execute actions independently. Use INTERRUPT button to stop."
@@ -1440,6 +1459,7 @@ class AIBrowser {
       ) as HTMLInputElement;
       if (toggle) toggle.checked = true;
     }
+    this.syncAutoApproveToMain();
   }
 
   /**
@@ -1447,6 +1467,18 @@ class AIBrowser {
    */
   private saveAutoApprove() {
     localStorage.setItem("auto-approve", this.autoApprove.toString());
+  }
+
+  /**
+   * Mirror the Auto-Approve toggle into the main process so remote Hermes
+   * agent actions (navigate/click/type/...) also run without a dialog while
+   * it is on. Scripts and file uploads always ask.
+   */
+  private syncAutoApproveToMain() {
+    const api = (window.electronAPI as any) || {};
+    if (typeof api?.page?.setAutoApprove === "function") {
+      void api.page.setAutoApprove(this.autoApprove === true).catch(() => {});
+    }
   }
 
   /**
@@ -4761,7 +4793,8 @@ class AIBrowser {
     let prompt = userMessage;
     let contextParts: string[] = [];
 
-    if (useContext) {
+    const autoContext = this.settings.provider === "hermes";
+    if (useContext || autoContext) {
       const context = await this.getPageContext(false);
       if (context) {
         contextParts.push(`Current page: "${context.title}" (${context.url})`);
@@ -4910,8 +4943,9 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
       this.bindMessageMeta(assistantEl, assistantTurn);
       completedAssistantTurn = true;
 
-      // Agent mode: run the bounded action loop
-      if (this.agentMode) {
+      // Agent mode: only non-Hermes providers use the local action-block loop;
+      // Hermes acts through its native mcp__user_browser__* tools.
+      if (this.agentMode && this.settings.provider !== "hermes") {
         await this.runAgentLoop(response, runId);
       }
     } catch (error: any) {
@@ -5049,7 +5083,7 @@ Every page tool accepts an optional "tabId" (defaults to the active tab); refs (
    */
   private async callHermesAPI(messages: Message[]): Promise<string> {
     const payload = [
-      { role: "system", content: hermesSystemPrompt(this.agentMode) },
+      { role: "system", content: hermesSystemPrompt(this.agentMode, this.autoApprove) },
       ...messages.map((m) => ({ role: m.role, content: m.content })),
     ];
 

@@ -5550,12 +5550,14 @@ const REMOTE_CONTROL_HOST =
   process.env.AI_BROWSER_REMOTE_HOST || "127.0.0.1";
 const REMOTE_CONTROL_PORT = Number(process.env.AI_BROWSER_REMOTE_PORT || 8643);
 const REMOTE_BODY_LIMIT = 256 * 1024;
-// Remote callers never get the auto-approve shortcut: STATE_CHANGING tools
-// confirm on this laptop, SENSITIVE always confirms.
-const REMOTE_ACTION_OPTIONS: RunPageActionOptions = {
-  auto: false,
-  source: "remote",
-};
+// Auto-Approve toggle in the UI (default off). When the user turns it on,
+// remote Hermes agent STATE_CHANGING actions (navigate/click/type/...) skip the
+// native dialog too, exactly like the local agent loop. SENSITIVE tools
+// (`script`, `upload_file`) always confirm on this laptop no matter what.
+let uiAutoApprove = false;
+function remoteActionOptions(): RunPageActionOptions {
+  return { auto: uiAutoApprove, source: "remote" };
+}
 
 // Slice 5: runtime remote-control config, persisted at
 // userData/remote-config.json (0600). `enabled` controls the listener and
@@ -5770,7 +5772,7 @@ function startRemoteControl(): void {
 
     try {
       if (req.method === "GET" && pathname === "/v1/page") {
-        const result = await runPageAction("read_page", {}, REMOTE_ACTION_OPTIONS);
+        const result = await runPageAction("read_page", {}, remoteActionOptions());
         if (result.ok) return finish(200, result.data);
         if (result.error.code === "no_page") {
           return finish(503, { error: "no page loaded" });
@@ -5795,7 +5797,7 @@ function startRemoteControl(): void {
         const result = await runPageAction(
           "navigate",
           { url: parsed.url },
-          REMOTE_ACTION_OPTIONS
+          remoteActionOptions()
         );
         if (result.ok) {
           const dataUrl =
@@ -5835,7 +5837,7 @@ function startRemoteControl(): void {
         const result = await runPageAction(
           "script",
           { script: parsed.script },
-          REMOTE_ACTION_OPTIONS
+          remoteActionOptions()
         );
         if (result.ok) {
           return finish(200, {
@@ -5880,7 +5882,7 @@ function startRemoteControl(): void {
             dialogs: [],
           });
         }
-        const result = await runPageAction(toolName, toolArgs, REMOTE_ACTION_OPTIONS);
+        const result = await runPageAction(toolName, toolArgs, remoteActionOptions());
         const wantedTabId =
           typeof toolArgs["tabId"] === "string" ? toolArgs["tabId"].trim() : "";
         const snapshotTab = wantedTabId ? getTab(wantedTabId) : getActiveTab();
@@ -5945,6 +5947,11 @@ function rotateRemoteToken(): string {
   remoteTokenCache = newValue;
   return newValue;
 }
+
+ipcMain.handle("auto-approve-set", async (_event, enabled: unknown) => {
+  uiAutoApprove = enabled === true;
+  return { ok: true, autoApprove: uiAutoApprove };
+});
 
 ipcMain.handle("remote-control-status", async () => remoteControlStatus());
 
