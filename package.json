@@ -1,6 +1,6 @@
 {
   "name": "ai-browser",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Privacy-first Electron browser with local LLMs and the Hermes agent (MCP tools, multi-tab, permission tiers, audit log, themes)",
   "main": "dist/main.js",
   "scripts": {
