@@ -76,7 +76,7 @@ echo 1. Start LM Studio and load a model
 echo 2. Start LM Studio's local server (port 1234)
 echo 3. Run: start.bat (or: npm start)
 echo.
-echo For help, read START_HERE.md
+echo For help, read README.md
 echo.
 pause
 

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import re
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -379,8 +380,12 @@ class McpServerTests(unittest.TestCase):
     def test_no_personal_strings_in_server(self):
         with open(SERVER_SCRIPT, "r", encoding="utf-8") as fh:
             content = fh.read()
-        for marker in ("100.96", "100.107", "192.168.", "/home/", ".hermes", "(@protonmail)"):
+        for marker in ("192.168.", "/home/", ".hermes", "@protonmail"):
             self.assertNotIn(marker, content, f"personal string leaked: {marker}")
+        self.assertIsNone(
+            re.search(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+\b", content),
+            "Tailscale-range IP leaked",
+        )
 
 
 if __name__ == "__main__":

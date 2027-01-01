@@ -5,6 +5,25 @@ All notable changes to the AI Browser project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2027-01-01
+
+### Changed
+- Browser-aware Hermes agent prompt: lists all 19 `mcp__user_browser__*` tools, human-like browsing loop, speed rules, no `run_script` detours
+- Page title/URL/selection attached automatically to Hermes turns
+- Auto-Approve toggle now also skips the dialog for remote Hermes agent state-changing actions (script/upload always confirm)
+
+## [2.1.0] - 2026-12-30
+
+### Added
+- First-run onboarding wizard, LM Studio auto-detect, Hermes connection test with plain-language errors
+- Live agent activity timeline and collapsible Thinking block in the chat (gateway SSE `hermes.tool.progress` events)
+- Safe markdown chat, prompt chips, message Copy/Regenerate/Delete, friendly error cards with Retry
+- Help overlay, update-check banner, privacy/downloads panel, tab sleeping, EN/PT UI, app icon
+
+### Fixed
+- Release workflow packages Windows installer (Squirrel authors) and Linux .deb/.zip; RPM maker and the macOS runner job removed
+- CI runs on Ubuntu + Windows only; notify-status fails only on real failures
+
 ## [1.0.0] - 2025-10-22
 
 ### Added

@@ -290,7 +290,7 @@ Before submitting a PR, test these scenarios:
 
 4. **Update documentation** if needed:
    - README.md for new features
-   - EXAMPLES.md for new use cases
+   - README.md for new usage examples
    - Inline comments for complex code
 
 ### PR Template

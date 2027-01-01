@@ -1,6 +1,6 @@
 # AI Browser
 
-A powerful Electron-based desktop browser with integrated AI assistance, Inspired by AI browser innovation. Features context-aware AI chat, page summarization, task automation, and local tool integration via LM Studio. Optional user-configured cloud LLMs.
+A privacy-first Electron desktop browser with an AI sidekick: chat with the page you are on using local LLMs (LM Studio), Anthropic, or a Hermes Agent gateway, and let an AI agent drive the real browser through 19 page tools (MCP). Multi-tab, permission tiers with an audit log, streaming chat with a live agent tool-call timeline, five themes, English/Português UI.
 
 [![CI/CD](https://github.com/kaduxo/ai-browser/actions/workflows/ci.yml/badge.svg)](https://github.com/kaduxo/ai-browser/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/release/kaduxo/ai-browser.svg)](https://github.com/kaduxo/ai-browser/releases/latest)
@@ -11,6 +11,22 @@ A powerful Electron-based desktop browser with integrated AI assistance, Inspire
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B-green?logo=node.js)](https://nodejs.org/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Code of Conduct](https://img.shields.io/badge/Code%20of%20Conduct-Contributor%20Covenant-purple.svg)](CODE_OF_CONDUCT.md)
+
+## What's new in v2.1.1
+
+- **The Hermes agent knows it lives in the browser**: the embedded prompt tells
+  the agent where it is, lists all 19 `mcp__user_browser__*` tools, and
+  describes a human-like browsing loop (read the page, snapshot refs, click or
+  type, verify, report) with speed rules — batch tool calls, skip screenshot /
+  `run_script` detours, stop when the task is done.
+- **Automatic page context** for Hermes: the open tab's title, URL and
+  selected text are attached to every turn (no checkbox needed).
+- **Auto-Approve covers the Hermes agent too**: with Agent Mode +
+  Auto-Approve on, remote navigate / click / type / tabs actions run with no
+  dialog (audit log records `decision: "auto"`). `run_script` and
+  `upload_file` always ask on screen; Auto-Approve is off by default.
+- **One action path**: Hermes drives the browser only through its native MCP
+  tools; the local fenced action-block loop stays for LM Studio / Anthropic.
 
 ## What's new in v2.1
 
@@ -143,7 +159,7 @@ To create distributable packages for your platform:
 npm run make
 ```
 
-This creates installers and portable versions in the `out/make/` directory. See [RELEASE_GUIDE.md](RELEASE_GUIDE.md) for details.
+This creates installers and portable versions in the `out/make/` directory. Pushing a `v*` tag triggers `.github/workflows/release.yml`, which creates the GitHub release and uploads the Windows installer + zip and the Linux `.deb` + zip.
 
 ## Development
 
@@ -265,9 +281,11 @@ server over Tailscale.
   (encrypted with the OS keystore when available, file mode `0600`), never in
   this repository and never in `localStorage`
 - **Where the tools run**: the agent's tools, memory and skills execute on the
-  gateway host, not on this laptop. The browser only provides the open tab,
-  selected text, and the `[ACTION:...]` commands that navigate, search or run
-  page script in this window
+  gateway host, not on this laptop. The browser provides the open tab, page
+  title/URL and selected text as context, and the agent drives the tabs
+  through its own 19 `mcp__user_browser__*` tools (see Remote control below).
+  Its tool calls stream back into the chat as the live **Agent activity**
+  timeline (gateway SSE `hermes.tool.progress` events)
 - **Chat requests** are made from the Electron main process (the renderer has
   no network access to the gateway and never sees the key), with a 180 second
   timeout and an interrupt button that aborts the in-flight request
@@ -275,9 +293,12 @@ server over Tailscale.
 ### Remote control (Phase 2)
 
 The app exposes a small authenticated HTTP API on the laptop's Tailscale
-address so the Hermes agent on the gateway host can act on the open tab
-through its browser tools (`mcp_user_browser_navigate`,
-`mcp_user_browser_read_page`, `mcp_user_browser_run_script`).
+address so the Hermes agent on the gateway host can act on the open tabs
+through its own MCP tools. The bundled `mcp/ai-browser-mcp.py` server exposes
+19 tools (`mcp__user_browser__navigate`, `read_page`, `snapshot`, `click`,
+`type`, `press_key`, `scroll`, `wait_for`, `hover`, `highlight`, `find`,
+`select_option`, `screenshot`, `console`, `network`, `upload_file`,
+`run_script`, `search`, `tabs`) that all forward to `POST /v1/tool`.
 
 - Listener: `http://127.0.0.1:8643` by default; set `AI_BROWSER_REMOTE_HOST`
   to this laptop's Tailscale address (or another interface IP) and
@@ -602,10 +623,9 @@ We love contributions! 🎉 Please read our [Contributing Guide](CONTRIBUTING.md
 
 ### Development Resources
 
-- [Architecture Guide](ARCHITECTURE.md) - System design and architecture
-- [Agent Mode Guide](AGENT_MODE_GUIDE.md) - AI agent implementation
-- [Examples](EXAMPLES.md) - Usage examples and tutorials
-- [Release Guide](RELEASE_GUIDE.md) - Creating releases
+- [Contributing Guide](CONTRIBUTING.md) - Development setup and PR process
+- [Security Policy](SECURITY.md) - Reporting vulnerabilities
+- [Changelog](CHANGELOG.md) - Release history
 
 ## Support
 

@@ -308,10 +308,8 @@ Stuck? Need help?
 
 ## Additional Resources
 
-- [Architecture Guide](ARCHITECTURE.md) - System design
-- [Agent Mode Guide](AGENT_MODE_GUIDE.md) - AI agent details
-- [Examples](EXAMPLES.md) - Usage examples
-- [Release Guide](RELEASE_GUIDE.md) - Creating releases
+- [README](../README.md) - Setup, providers, MCP server and remote control
+- [Security Policy](../SECURITY.md) - Reporting vulnerabilities
 - [Electron Documentation](https://www.electronjs.org/docs)
 - [TypeScript Handbook](https://www.typescriptlang.org/docs/)
 
