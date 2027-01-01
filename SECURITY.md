@@ -6,7 +6,7 @@ Currently supported versions with security updates:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
+| 2.1.x   | :white_check_mark: |
 
 ## Security Features
 
@@ -41,6 +41,28 @@ AI Browser is designed with security as a top priority:
    - File operations logged
    - Shell commands recorded
 
+### Permission model (v2)
+
+- Every page tool runs through one permission layer in the main process:
+  `read_only` tools (`read_page`, `snapshot`, `find`, `screenshot`, `console`,
+  `network`, `tabs list`, ...) run silently; `state_changing` tools
+  (`navigate`, `click`, `type`, `press_key`, `scroll`, `select_option`,
+  `tabs new/select/close`, ...) ask for approval, with an optional
+  "allow this host" choice persisted in `userData/permission-rules.json`
+  (mode `0600`); `sensitive` tools (`run_script`, `upload_file`) always show
+  an on-screen confirmation.
+- **Auto-Approve** is off by default. When turned on (Agent Mode toolbar), it
+  skips the dialog for state-changing tools, including remote requests coming
+  from the Hermes agent; `run_script` and `upload_file` still always ask.
+- Every decision is appended to a JSONL audit log at
+  `userData/audit-log.jsonl` (mode `0600`, rotates at 2 MB).
+- Remote control listens only on the configured interface (default
+  `127.0.0.1`, typically set to the machine's Tailscale address), requires a
+  Bearer token stored in `userData/remote-token.json` (mode `0600`), offers a
+  read-only switch, a 120 requests / 60 s rate limit and token rotation.
+- API keys live only in Electron's user-data folder (mode `0600`, OS keystore
+  when available), never in `localStorage` and never in this repository.
+
 ### Security Best Practices for Users
 
 1. **Review All Generated Scripts**
@@ -74,9 +96,9 @@ AI Browser is designed with security as a top priority:
 
 **DO NOT** create a public GitHub issue for security vulnerabilities.
 
-Instead, please report security issues via:
-- **Email**: security@example.com (replace with actual email)
-- **GitHub Security Advisory**: Use the "Security" tab on GitHub
+Instead, please report security issues privately through
+[GitHub Security Advisories](https://github.com/kaduxo/ai-browser/security/advisories/new)
+(the "Security" tab → "Report a vulnerability").
 
 ### What to Include
 
@@ -161,7 +183,7 @@ When reporting a security vulnerability, please include:
 
 **Mitigations**:
 - Disabled by default
-- Step-by-step confirmations
+- Confirmations for state-changing actions unless Auto-Approve is on; scripts and uploads always confirm
 - Clear action descriptions
 - Global interrupt button
 - All actions logged
